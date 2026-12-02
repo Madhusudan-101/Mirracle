@@ -7,7 +7,7 @@
 
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
-import type { ResumeAnalysisResult } from "@/types/candidate/sync";
+import type { ResumeAnalysisResult } from "@/types/candidate/resumeAnalysis";
 
 interface ResumeAnalysisState {
   result: ResumeAnalysisResult | null;

@@ -57,7 +57,7 @@ import {
   ProfileAnalyzerPanel,
   ScoreRing,
   verdictTone,
-} from "@/components/candidate/ProfileSyncPanel";
+} from "@/components/candidate/ResumeAnalyzerPanel";
 import { computeDnaBreakdown, computeDnaScore, computeSkillDna } from "@/lib/skillDna";
 import { practiceService } from "@/services/api/candidate/practice";
 import { peerService, type PeerReport } from "@/services/api/candidate/peer";
@@ -68,7 +68,10 @@ import { PeerInterviewMatchModal } from "@/components/candidate/PeerInterviewMat
 import { ScheduledMeetingsList } from "@/components/candidate/ScheduledMeetingsList";
 import { UpcomingMeetings } from "@/components/candidate/UpcomingMeetings";
 import { usePeerInterviewStore } from "@/store/candidate/peerInterview";
-import { extractLeetCodeUsername, syncService } from "@/services/api/candidate/sync";
+import {
+  extractLeetCodeUsername,
+  resumeAnalysisService,
+} from "@/services/api/candidate/resumeAnalysis";
 import { ApiClientError } from "@/services/api/client";
 import type { PracticeRecommendations } from "@/types/candidate/practice";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -214,7 +217,7 @@ function CandidatePortal() {
     if (!session?.user.id) return;
     clearResumeAnalysis();
     let cancelled = false;
-    syncService
+    resumeAnalysisService
       .getMyResumeAnalysis()
       .then((saved) => {
         if (cancelled || !saved) return;

@@ -1,6 +1,6 @@
 /**
- * ProfileSyncPanel
- * ────────────────
+ * ResumeAnalyzerPanel
+ * ───────────────────
  * ProfileAnalyzerPanel: the candidate uploads only their resume + target
  * role. The backend extracts GitHub/LeetCode/Codeforces profile links from
  * the resume's own hyperlinks, fetches whichever it finds, and returns one
@@ -43,20 +43,20 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Accordion, AccordionItem, AccordionTrigger, AccordionContent } from "@/components/ui/accordion";
 import {
-  syncService,
+  resumeAnalysisService,
   extractGitHubUsername,
   extractLeetCodeUsername,
   extractCodeforcesHandle,
-} from "@/services/api/candidate/sync";
+} from "@/services/api/candidate/resumeAnalysis";
 import { linkedinService } from "@/services/api/candidate/linkedin";
 import { useResumeAnalysisStore } from "@/store/candidate/resumeAnalysis";
-import { TECH_ROLES } from "@/types/candidate/sync";
+import { TECH_ROLES } from "@/types/candidate/resumeAnalysis";
 import type {
   AnalysisResult,
   ResumeAnalysisResult,
   CombinedAnalysisResponse,
   MissingPlatform,
-} from "@/types/candidate/sync";
+} from "@/types/candidate/resumeAnalysis";
 import type { LinkedInAnalysisResult, LinkedInSectionRating } from "@/types/candidate/linkedin";
 
 // ── Score ring (SVG donut) ────────────────────────────────────────────
@@ -758,7 +758,7 @@ export function ProfileAnalyzerPanel() {
 
   const runAnalysis = async (usernames: typeof knownUsernames) => {
     if (!resumeFile || !targetRole) return;
-    const res = await syncService.analyzeResume(resumeFile, targetRole, usernames);
+    const res = await resumeAnalysisService.analyzeResume(resumeFile, targetRole, usernames);
     setCombined(res);
     setKnownUsernames((prev) => ({ ...prev, ...res.detected_profiles }));
     setResumeAnalysisResult(res.resume_analysis, targetRole);

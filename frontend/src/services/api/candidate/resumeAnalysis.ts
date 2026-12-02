@@ -1,10 +1,14 @@
 /**
- * Sync API service — talks to POST /api/v1/analyze-resume, the sole
- * endpoint behind the resume-first unified analyzer.
+ * Resume analysis API service: talks to POST /api/v1/analyze-resume (and
+ * GET /api/v1/analyze-resume/me), the endpoints behind the resume-first
+ * unified analyzer.
  */
 
 import { request } from "../client";
-import type { CombinedAnalysisResponse, SavedResumeAnalysisResponse } from "@/types/candidate/sync";
+import type {
+  CombinedAnalysisResponse,
+  SavedResumeAnalysisResponse,
+} from "@/types/candidate/resumeAnalysis";
 
 // ── Username extraction helpers ──────────────────────────────────────
 
@@ -91,7 +95,7 @@ export function extractCodeforcesHandle(input: string): string {
 
 // ── API calls ────────────────────────────────────────────────────────
 
-export const syncService = {
+export const resumeAnalysisService = {
   /**
    * Upload a resume + target role and get one unified authenticity +
    * employability analysis. GitHub/LeetCode/Codeforces usernames are all
