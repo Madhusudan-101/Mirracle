@@ -69,6 +69,7 @@ MIGRATIONS = [
     "db/online_assessment_languages_migration.sql", "db/online_assessment_events_migration.sql",
     "db/online_assessment_proctoring_migration.sql", "db/online_assessment_feedback_migration.sql",
     "db/online_assessment_precheck_migration.sql",
+    "db/online_assessment_authoring_migration.sql",
 ]
 
 fails = []
@@ -93,9 +94,9 @@ cur.execute(PRELUDE)
 for m in MIGRATIONS:
     cur.execute(open(os.path.join(BACKEND, m), encoding="utf-8").read())
 # idempotent: every OA file must be safely re-runnable
-for m in MIGRATIONS[-7:]:
+for m in MIGRATIONS[-8:]:
     cur.execute(open(os.path.join(BACKEND, m), encoding="utf-8").read())
-check("all migrations apply, the seven OA ones twice", True)
+check("all migrations apply, the eight OA ones twice", True)
 
 
 def rejected(sql, args=()):
@@ -127,6 +128,29 @@ cur.execute("select count(*) from oa_problems p where validated and not exists "
 check("every validated problem has at least one visible example", cur.fetchone()[0] == 0)
 cur.execute("select count(*) from oa_problems p where validated and (select count(*) from oa_problem_tests t where t.problem_id=p.id and not t.is_visible) = 0")
 check("every validated problem has hidden tests", cur.fetchone()[0] == 0)
+
+# The seed above was loaded AFTER the authoring migration (as on a fresh database), with no
+# status / weight: running that migration again backfills both.
+cur.execute(open(os.path.join(BACKEND, "db/online_assessment_authoring_migration.sql"), encoding="utf-8").read())
+cur.execute("select count(*) filter (where status='validated'), count(*) filter (where validated), "
+            "count(*) filter (where company_id is not null) from oa_problems")
+n_status, n_validated, n_owned = cur.fetchone()
+check("platform problems: status backfilled from validated, none owned by a company",
+      n_status == n_validated == sum(1 for p in seed if p["validated"]) and n_owned == 0, (n_status, n_validated, n_owned))
+cur.execute("select count(*) filter (where is_visible and weight <> 0), count(*) filter (where not is_visible and weight <> 1) from oa_problem_tests")
+check("visible examples weigh 0, hidden tests weigh 1", cur.fetchone() == (0, 0))
+cur.execute(open(os.path.join(BACKEND, "db/online_assessment_authoring_migration.sql"), encoding="utf-8").read())
+cur.execute("update oa_problem_tests set weight = 3 where problem_id = 'two-sum' and position = 1")
+cur.execute(open(os.path.join(BACKEND, "db/online_assessment_authoring_migration.sql"), encoding="utf-8").read())
+cur.execute("select weight from oa_problem_tests where problem_id = 'two-sum' and position = 1")
+check("re-running the migration never overwrites a weight set on purpose", float(cur.fetchone()[0]) == 3)
+cur.execute("update oa_problem_tests set weight = 0 where problem_id = 'two-sum' and position = 1")
+check("bad status / visibility / limits / weight rejected",
+      rejected("update oa_problems set status='published' where id='two-sum'")
+      and rejected("update oa_problems set visibility='public' where id='two-sum'")
+      and rejected("update oa_problems set time_limit_ms=50 where id='two-sum'")
+      and rejected("update oa_problems set memory_mb=4096 where id='two-sum'")
+      and rejected("update oa_problem_tests set weight=-1 where problem_id='two-sum'"))
 
 check("bad compare mode rejected", rejected("insert into oa_problems(id,title,statement_html,function_name,compare) values ('x','x','x','x','weird')"))
 check("bad difficulty rejected", rejected("insert into oa_problems(id,title,statement_html,function_name,difficulty) values ('y','y','y','y','Impossible')"))
@@ -183,6 +207,58 @@ check("student sees their own invite and attempt", mine["oa_invites"] == 1 and m
 check("another student sees neither", other["oa_invites"] == 0 and other["oa_attempts"] == 0, other)
 check("hidden tests, submissions and answers are not readable by students",
       all(v in (0, "denied") for k, v in mine.items() if k in ("oa_problem_tests", "oa_submissions", "oa_answers")), mine)
+
+# ── Company-authored problems: a company reads the platform + its own, never another's ──
+OWN2, CO2 = "00000000-0000-0000-0000-0000000000b2", "a2000000-0000-0000-0000-000000000002"
+cur.execute("insert into auth.users(id,email) values (%s,'o2@x.t')", (OWN2,))
+cur.execute("insert into profiles(id,email,role,name) values (%s,'o2@x.t','company','O2')", (OWN2,))
+cur.execute("insert into companies(id,owner_id,name,industry,size) values (%s,%s,'K2','Software','50-200')", (CO2, OWN2))
+for pid, co in (("co-a-1", CO), ("co-b-1", CO2)):
+    cur.execute("insert into oa_problems(id,title,statement_html,function_name,company_id,status,validated) "
+                "values (%s,'P','x','f',%s,'validated',true)", (pid, co))
+    cur.execute("insert into oa_problem_solutions(problem_id,language,source) values (%s,'python','def f(): pass')", (pid,))
+check("a problem's solutions are one per language",
+      rejected("insert into oa_problem_solutions(problem_id,language,source) values ('co-a-1','python','x')")
+      and rejected("insert into oa_problem_solutions(problem_id,language,source) values ('co-a-1','ruby','x')"))
+
+
+def visible_to(uid):
+    cur.execute("begin"); cur.execute("set local role authenticated")
+    cur.execute("select set_config('request.jwt.claim.sub', %s, true)", (uid,))
+    out = {}
+    for name, sql in (("platform", "select count(*) from oa_problems where company_id is null"),
+                      ("own_a", "select count(*) from oa_problems where id='co-a-1'"),
+                      ("own_b", "select count(*) from oa_problems where id='co-b-1'"),
+                      ("solutions", "select count(*) from oa_problem_solutions"),
+                      ("tests", "select count(*) from oa_problem_tests")):
+        cur.execute("savepoint sp")
+        try:
+            cur.execute(sql); out[name] = cur.fetchone()[0]
+        except psycopg2.Error:
+            out[name] = "denied"; cur.execute("rollback to savepoint sp")
+    cur.execute("rollback")
+    return out
+
+
+a, b, stu = visible_to(OWN), visible_to(OWN2), visible_to(S1)
+check("company A reads the platform library and its own problem, not B's",
+      a["platform"] == len(seed) and a["own_a"] == 1 and a["own_b"] == 0, a)
+check("company B reads its own problem, not A's", b["own_b"] == 1 and b["own_a"] == 0, b)
+check("reference solutions and tests are never readable with a user token",
+      all(x[k] in (0, "denied") for x in (a, b, stu) for k in ("solutions", "tests")), (a, b, stu))
+check("a candidate still reads no problems directly",
+      all(stu[k] in (0, "denied") for k in ("platform", "own_a", "own_b")), stu)
+cur.execute("insert into oa_attempts(application_id,student_id,assessment_id,problem_draw) values (%s,%s,%s,%s)",
+            (AP2, S2, ASM, json.dumps({Q: "two-sum"})))
+cur.execute("update oa_questions set problem_pool=%s where id=%s", (["two-sum", "co-a-1"], Q))
+cur.execute("insert into oa_submissions(attempt_id,question_id,language,source,verdict,passed,total,score,passed_weight,total_weight) "
+            "values (%s,%s,'python','x','wrong_answer',3,5,40,2,5)", (ATT, Q))
+check("pools, draws and weighted submission totals are stored", True)
+cur.execute("delete from oa_problems where id='co-b-1'")
+cur.execute("select count(*) from oa_problem_solutions where problem_id='co-b-1'")
+check("deleting a problem removes its solutions", cur.fetchone()[0] == 0)
+cur.execute("update oa_questions set problem_pool=null where id=%s", (Q,))
+cur.execute("delete from oa_problems where id='co-a-1'")   # the checks below are about the platform library
 
 # ── Java / C++, event log, webcam (the three newer migrations) ──────
 cur.execute("select count(*) from oa_problems where validated and not ('java' = any(languages) and 'cpp' = any(languages) and signature is not null)")
