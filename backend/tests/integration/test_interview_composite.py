@@ -306,3 +306,28 @@ def test_candidate_facing_generators_never_receive_company_interview_details(env
     interview = seen["analysis_json"]["dimensions"]["interview"]
     assert interview["score"] is None and "integrity" not in str(seen["analysis_json"])
 
+
+
+# ── integrity is shown to the company, never scored ─────────────────
+
+def test_integrity_events_never_change_the_interview_score_or_the_composite(env, world, scoring):
+    import asyncio
+    from app.services.candidate import application_scoring_service as svc
+    inv = finish_interview(env, world, overall_score=82)
+    room = room_of(env, inv["id"])
+    asyncio.run(svc.run_scoring_for_application(world.app["id"], rescore=True))
+    import copy
+    clean = copy.deepcopy(analysis(env, world))        # a snapshot: the fake DB hands out its own row
+    for kind in ("tab_hidden", "window_blur", "camera_lost", "mic_lost", "no_face", "multiple_faces",
+                 "camera_blocked") * 4:
+        env.db.add("ai_voice_interview_integrity_events", room_id=room, student_id="stu-1", kind=kind)
+    env.db.one("ai_interview_invites", id=inv["id"]).update({"integrity_review": "confirmed"})
+    asyncio.run(svc.run_scoring_for_application(world.app["id"], rescore=True))
+    flagged = analysis(env, world)
+    assert flagged["weighted_composite"] == clean["weighted_composite"] == 70.4
+    assert flagged["analysis_json"]["dimensions"]["interview"]["score"] == 82
+    assert flagged["placement_probability"] == clean["placement_probability"]
+    # What changes is only the information shown to the hiring team.
+    meta = flagged["analysis_json"]["scoring_meta"]["interview"]
+    assert meta["integrity_flag_count"] == 28 and meta["integrity_review"] == "confirmed"   # 7 kinds x 4
+    assert clean["analysis_json"]["scoring_meta"]["interview"]["integrity_flag_count"] == 0
