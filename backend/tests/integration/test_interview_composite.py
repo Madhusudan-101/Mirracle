@@ -233,3 +233,76 @@ def test_bad_grader_numbers_are_refused(env, world, scoring):
     assert start(env, world.ch, inv["id"]).status_code == 200
     assert report(env, room_of(env, inv["id"]), grader_spread=-5).status_code == 422
     assert report(env, room_of(env, inv["id"]), grader_runs=0).status_code == 422
+
+
+# ── coverage and confidence in the API, and what each side may see ──
+
+def get_company_view(env, w):
+    return env.client.get(f"/company/jobs/{w.job['id']}/applicants/{w.app['id']}", headers=w.hr)
+
+
+def get_candidate_view(env, w):
+    return env.client.get(f"/candidate/jobs/applications/{w.app['id']}", headers=w.ch)
+
+
+def test_company_sees_coverage_interview_source_and_integrity_count(env, world, scoring):
+    inv = finish_interview(env, world, overall_score=82)
+    room = room_of(env, inv["id"])
+    for kind in ("tab_hidden", "multiple_faces"):
+        env.db.add("ai_voice_interview_integrity_events", room_id=room, student_id="stu-1", kind=kind)
+    from app.services.candidate import application_scoring_service as svc
+    import asyncio
+    asyncio.run(svc.run_scoring_for_application(world.app["id"], rescore=True))      # picks up the flags
+    r = get_company_view(env, world)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    # resume 40, github 20, leetcode 20, interview 20 are weighted; assessment (0) is not.
+    assert body["scoring_meta"]["coverage"] == 1.0
+    meta = body["scoring_meta"]["interview"]
+    assert meta["source"] == "company_interview" and meta["score"] == 82 and meta["integrity_flag_count"] == 2
+    assert body["analysis_json"]["scoring_meta"] == body["scoring_meta"]
+    assert body["analysis_json"]["dimensions"]["interview"]["score"] == 82
+    assert body["weighted_composite"] == 70.4                      # integrity flags changed nothing
+
+
+def test_coverage_drops_when_there_is_no_interview(env, world, scoring):
+    from app.services.candidate import application_scoring_service as svc
+    import asyncio
+    asyncio.run(svc.run_scoring_for_application(world.app["id"], rescore=True))
+    body = get_company_view(env, world).json()
+    assert body["scoring_meta"] == {"coverage": 0.8, "interview": None}
+    assert body["weighted_composite"] == round((80 * 40 + 60 * 20 + 50 * 20) / 80, 2)
+
+
+def test_the_candidate_never_sees_the_company_interviews_details(env, world, scoring):
+    inv = finish_interview(env, world, overall_score=82)
+    room = room_of(env, inv["id"])
+    env.db.add("ai_voice_interview_integrity_events", room_id=room, student_id="stu-1", kind="tab_hidden")
+    from app.services.candidate import application_scoring_service as svc
+    import asyncio
+    asyncio.run(svc.run_scoring_for_application(world.app["id"], rescore=True))
+    r = get_candidate_view(env, world)
+    assert r.status_code == 200, r.text
+    body = r.json()
+    interview = body["analysis_json"]["dimensions"]["interview"]
+    assert interview["score"] is None and "hiring team only" in interview["rationale"]
+    text = str(body)
+    assert "integrity" not in text and "competency_scores" not in text and "System design" not in text
+    assert body["scoring_meta"] == {"coverage": 1.0, "interview": {"source": "company_interview"}}
+    # The company's copy is the full one, and the stored row was not altered by the candidate's read.
+    assert get_company_view(env, world).json()["analysis_json"]["dimensions"]["interview"]["score"] == 82
+
+
+def test_candidate_facing_generators_never_receive_company_interview_details(env, world, scoring, monkeypatch):
+    finish_interview(env, world, overall_score=82)
+    import app.routers.candidate.jobs as cand_jobs
+    seen = {}
+
+    async def fake_plan(**kw):
+        seen.update(kw)
+        raise RuntimeError("stop here")                  # the 502 is fine: only the input matters
+    monkeypatch.setattr(cand_jobs, "generate_prep_plan", fake_plan)
+    env.client.get(f"/candidate/jobs/applications/{world.app['id']}/prep-plan?refresh=true", headers=world.ch)
+    interview = seen["analysis_json"]["dimensions"]["interview"]
+    assert interview["score"] is None and "integrity" not in str(seen["analysis_json"])
+

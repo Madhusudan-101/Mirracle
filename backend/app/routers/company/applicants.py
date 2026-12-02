@@ -147,6 +147,7 @@ def get_applicant_analysis_route(
             if analysis.get("weight_coverage_pct") is not None else None
         ),
         unavailable_dimensions=analysis.get("unavailable_dimensions") or [],
+        scoring_meta=(analysis["analysis_json"] or {}).get("scoring_meta"),
         generated_at=str(analysis["generated_at"]),
         cover_letter=application.get("cover_letter"),
         screening_answers=[CompanyScreeningAnswerOut(**a) for a in screening_answers],

@@ -37,6 +37,7 @@ from ...crud import (
     update_tailoring_run,
 )
 from ...services.candidate import resume_tailor_agent
+from ...services.candidate.application_scoring_service import candidate_safe_analysis
 from ...services.candidate.resume_history_service import load_previous_analysis
 from ...services.candidate.resume_tailor_agent import tailor_resume
 from ...services.llm_quota import DRAFTS, charge_llm_call
@@ -125,7 +126,8 @@ async def tailor_resume_route(
     if not job:
         raise HTTPException(status_code=404, detail="Job not found.")
 
-    analysis_json = analysis.get("analysis_json") or {}
+    # Candidate-facing generation: never feed it a company interview's details.
+    analysis_json = candidate_safe_analysis(analysis.get("analysis_json"))
     original_text = prev.resume_text
 
     # A plain revisit returned the cached run above for free; only this path calls the model.

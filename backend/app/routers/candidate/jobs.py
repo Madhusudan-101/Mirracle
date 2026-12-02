@@ -63,6 +63,7 @@ from ...crud import (
 )
 from ...services.candidate import prep_plan_agent
 from ...services.candidate.application_scoring_service import (
+    candidate_safe_analysis,
     run_scoring_for_application,
     student_has_scoring_inputs,
 )
@@ -237,7 +238,9 @@ def my_application_analysis_route(
         student_id=analysis["student_id"],
         job_id=analysis["job_id"],
         company_id=analysis["company_id"],
-        analysis_json=analysis["analysis_json"],
+        # The candidate's own view: a company interview's details are withheld (see candidate_safe_analysis).
+        analysis_json=(safe := candidate_safe_analysis(analysis["analysis_json"])),
+        scoring_meta=safe.get("scoring_meta"),
         placement_probability=float(analysis["placement_probability"]),
         weighted_composite=float(analysis["weighted_composite"]),
         weights_snapshot=analysis["weights_snapshot"],
@@ -421,7 +424,7 @@ async def my_prep_plan_route(
             job=job,
             required_skills=required_skills,
             weights=weights,
-            analysis_json=analysis["analysis_json"],
+            analysis_json=candidate_safe_analysis(analysis["analysis_json"]),
             weighted_composite=float(analysis["weighted_composite"]),
             placement_probability=float(analysis["placement_probability"]),
             rounds=rounds,

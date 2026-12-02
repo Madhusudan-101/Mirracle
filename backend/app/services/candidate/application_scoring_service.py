@@ -93,6 +93,58 @@ def _get_job_scoring_model_version_id() -> Optional[str]:
         return None
 
 
+_HIDDEN_FROM_CANDIDATE = "Assessed in this company's interview. Details are shared with the hiring team only."
+
+
+def build_scoring_meta(coverage: float, interview_signal: Optional[dict]) -> dict:
+    """Extra, auditable facts stored next to a score (analysis_json["scoring_meta"]).
+    coverage: 0-1 share of the job's weight that sits on scored dimensions.
+    interview: where dimensions.interview came from and how far to trust it (null = no data).
+    integrity_flag_count is information for the hiring team only; it never changes a score."""
+    interview = None
+    if interview_signal:
+        interview = {
+            "source": interview_signal.get("source"),
+            "score": interview_signal.get("score"),
+            "completed_at": interview_signal.get("completed_at") or interview_signal.get("most_recent_at"),
+        }
+        if interview_signal.get("source") == "company_interview":
+            interview.update(
+                competency_scores=interview_signal.get("competency_scores") or [],
+                integrity_flag_count=int(interview_signal.get("integrity_flag_count") or 0),
+                integrity_review=interview_signal.get("integrity_review"),
+            )
+        else:
+            interview.update(confidence=interview_signal.get("confidence"),
+                             attempts_counted=interview_signal.get("attempts_counted"))
+    return {"coverage": coverage, "interview": interview}
+
+
+def candidate_safe_analysis(analysis_json: Optional[dict]) -> dict:
+    """The analysis as a CANDIDATE may see it (and as candidate-facing generators, like the prep
+    plan, may read it). A company's own interview report is never shown to the candidate, so when
+    dimensions.interview came from it, its score, rationale and evidence are withheld and the
+    integrity data is dropped. Practice-interview data is the candidate's own and stays.
+    Note the composite still reflects the interview: only the interview's own details are hidden."""
+    data = dict(analysis_json or {})
+    meta = dict(data.get("scoring_meta") or {})
+    interview_meta = meta.get("interview") or {}
+    dims = dict(data.get("dimensions") or {})
+    from_company = (interview_meta.get("source") == "company_interview"
+                    or (dims.get("interview") or {}).get("source") == "company_interview")
+    if from_company:
+        if "interview" in dims:
+            dims["interview"] = {"score": None, "rationale": _HIDDEN_FROM_CANDIDATE, "evidence": [],
+                                 "source": "company_interview"}
+            data["dimensions"] = dims
+        meta["interview"] = {"source": "company_interview"}
+    elif interview_meta:
+        meta["interview"] = {k: v for k, v in interview_meta.items() if k != "integrity_flag_count"}
+    if meta:
+        data["scoring_meta"] = meta
+    return data
+
+
 def interview_signal_for(application: dict) -> Optional[dict]:
     """The interview evidence for dimensions.interview, best first:
       1. this company's own AI interview for this job (source "company_interview"),
@@ -178,7 +230,10 @@ async def run_scoring_for_application(application_id: str, rescore: bool = False
             "job_id": app_row["job_id"],
             "company_id": app_row["company_id"],
             "model_version_id": _get_job_scoring_model_version_id(),
-            "analysis_json": outcome.result.model_dump(mode="json"),
+            "analysis_json": {
+                **outcome.result.model_dump(mode="json"),
+                "scoring_meta": build_scoring_meta(outcome.coverage, interview_signal),
+            },
             "placement_probability": outcome.result.placement_probability,
             "weighted_composite": composite,
             "weights_snapshot": weights_snapshot,

@@ -1009,6 +1009,9 @@ class ApplicationAnalysisOut(BaseModel):
     # stored before db/job_scoring_coverage_migration.sql.
     weight_coverage_pct: Optional[float] = None
     unavailable_dimensions: List[str] = Field(default_factory=list)
+    # Convenience copy of analysis_json["scoring_meta"] (coverage 0-1, and where the interview
+    # number came from). Absent on analyses stored before it existed.
+    scoring_meta: Optional[Dict[str, Any]] = None
     generated_at: str
     # What the student submitted at apply time — read back on the company's
     # applicant detail panel (and echoed to the student on their own view).

@@ -226,3 +226,74 @@ def test_score_application_overwrites_the_interview_after_the_model_responds(mon
     assert r.dimensions.interview.score == 82 and r.dimensions.interview.source == "company_interview"
     _install(monkeypatch, [model_json(interview=99)])
     assert _score(AV).dimensions.interview.score is None                   # no interview data
+
+
+# ── coverage and the candidate-safe view ────────────────────────────
+from app.services.candidate import application_scoring_service as SVC  # noqa: E402
+
+
+def dims(**scores):
+    from app.services.candidate.job_scoring_agent import JobScoringDimensions
+    return JobScoringDimensions.model_validate({
+        d: {"score": scores.get(d), "rationale": "r", "evidence": []} for d in A._DIMENSIONS})
+
+
+def test_coverage_is_the_share_of_weight_on_scored_dimensions():
+    # weights 40/20/20/10/10
+    assert A.composite_and_coverage(dims(resume=80, github=60, leetcode=50, interview=70, assessment=40), W).coverage == 1.0
+    assert A.composite_and_coverage(dims(resume=80, github=60, leetcode=50), W).coverage == 0.8
+    assert A.composite_and_coverage(dims(resume=80), W).coverage == 0.4
+    assert A.composite_and_coverage(dims(), W).coverage == 0.0
+    assert A.composite_and_coverage(dims(resume=80), dict.fromkeys(W, 0)).coverage == 0.0     # no weight at all
+    assert A.composite_and_coverage(dims(resume=80, interview=70), {**W, "interview_weight": 0}).coverage == round(40 / 90, 4)
+
+
+def test_adding_coverage_does_not_change_the_composite():
+    d = dims(resume=83, github=61, leetcode=47)
+    assert A.composite_and_coverage(d, W).composite == A.compute_weighted_composite(d, W) == round((83*40 + 61*20 + 47*20) / 80, 2)
+    only_unweighted = {**W, "resume_weight": 0, "github_weight": 0, "leetcode_weight": 0}
+    d = dims(resume=60, github=80)                                   # the plain-mean fallback is unchanged
+    assert A.composite_and_coverage(d, only_unweighted).composite == A.compute_weighted_composite(d, only_unweighted) == 70.0
+    assert A.finalize_scoring(A.parse_scoring_output(model_json(), AV), W, AV).coverage == 0.8
+
+
+COMPANY_ANALYSIS = {
+    "dimensions": {"resume": {"score": 80, "rationale": "ok", "evidence": ["e"]},
+                   "interview": {"score": 82, "rationale": "From this company's own AI interview. Strong.",
+                                 "evidence": ["quote"], "source": "company_interview"}},
+    "recruiter_verdict": {"label": "Fit"},
+    "scoring_meta": {"coverage": 0.9, "interview": {
+        "source": "company_interview", "score": 82, "integrity_flag_count": 3, "integrity_review": "confirmed",
+        "competency_scores": [{"name": "X", "score": 80}]}},
+}
+
+
+def test_scoring_meta_describes_the_interview_source():
+    company = SVC.build_scoring_meta(0.9, COMPANY_SIGNAL | {"integrity_flag_count": 2, "integrity_review": None})
+    assert company["coverage"] == 0.9 and company["interview"]["source"] == "company_interview"
+    assert company["interview"]["integrity_flag_count"] == 2 and company["interview"]["score"] == 82
+    practice = SVC.build_scoring_meta(0.8, SIGNAL)
+    assert practice["interview"] == {"source": "practice_average", "score": 70, "completed_at": "2026-11-30",
+                                     "confidence": "medium", "attempts_counted": 3}
+    assert SVC.build_scoring_meta(0.4, None) == {"coverage": 0.4, "interview": None}
+
+
+def test_candidates_never_see_a_company_interviews_details():
+    safe = SVC.candidate_safe_analysis(COMPANY_ANALYSIS)
+    assert safe["dimensions"]["interview"]["score"] is None and safe["dimensions"]["interview"]["evidence"] == []
+    assert "quote" not in str(safe) and "Strong" not in str(safe) and "integrity" not in str(safe)
+    assert safe["scoring_meta"] == {"coverage": 0.9, "interview": {"source": "company_interview"}}
+    assert safe["dimensions"]["resume"]["score"] == 80 and safe["recruiter_verdict"] == {"label": "Fit"}
+    assert COMPANY_ANALYSIS["dimensions"]["interview"]["score"] == 82           # the stored analysis is untouched
+
+
+def test_a_candidates_own_practice_data_stays_visible_and_old_analyses_pass_through():
+    practice = {"dimensions": {"interview": {"score": 70, "rationale": "Based on 3 sessions", "evidence": [],
+                                             "source": "practice_average"}},
+                "scoring_meta": {"coverage": 0.8, "interview": {"source": "practice_average", "score": 70,
+                                                                "integrity_flag_count": 9}}}
+    safe = SVC.candidate_safe_analysis(practice)
+    assert safe["dimensions"]["interview"]["score"] == 70 and "integrity_flag_count" not in str(safe)
+    legacy = {"dimensions": {"interview": {"score": 55, "rationale": "old"}}, "placement_probability": 70}
+    assert SVC.candidate_safe_analysis(legacy) == legacy                          # no source, no meta: unchanged
+    assert SVC.candidate_safe_analysis(None) == {}

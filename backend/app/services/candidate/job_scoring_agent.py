@@ -37,7 +37,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, NamedTuple, Optional
 
 from google import genai
 from google.genai import types as genai_types
@@ -228,7 +228,10 @@ def interview_signal_text(signal: Dict[str, Any]) -> str:
         ) or "    (none recorded)"
         return (
             "INTERVIEW SIGNAL (source: company_interview - THIS company's own AI interview for this "
-            "job, graded against the company's rubric; use this as the basis for dimensions.interview):\n"
+            "job, graded against the company's rubric; use this as the basis for dimensions.interview). "
+            "The candidate is NOT shown the interview results: mention them only in "
+            "dimensions.interview.rationale, never in recruiter_verdict, skills_match or any other "
+            "dimension:\n"
             f"  overall_score: {signal.get('score')}\n"
             f"  completed_at: {signal.get('completed_at')}\n"
             f"  competency_scores:\n{comps}\n"
@@ -350,6 +353,7 @@ class ScoringOutcome:
     weighted_composite: float             # recomputed here, over available dimensions only
     weight_coverage_pct: float            # sum of the ORIGINAL weights of available dimensions
     unavailable_dimensions: List[str]     # in _DIMENSIONS order
+    coverage: float = 0.0                 # 0-1, weight of the dimensions that ended up scored (see composite_and_coverage)
 
 
 def weight_coverage(weights: Dict[str, int], available: Dict[str, bool]) -> float:
@@ -397,11 +401,13 @@ def finalize_scoring(
                 "source": source if interview_signal else current.source,
             }))
     enforced = result.model_copy(update={"dimensions": dims})
+    scored = composite_and_coverage(dims, weights)
     return ScoringOutcome(
         result=enforced,
-        weighted_composite=compute_weighted_composite(dims, weights),
+        weighted_composite=scored.composite,
         weight_coverage_pct=weight_coverage(weights, available),
         unavailable_dimensions=unavailable,
+        coverage=scored.coverage,
     )
 
 
@@ -513,12 +519,36 @@ async def score_application(
     ) from last_error
 
 
+class CompositeResult(NamedTuple):
+    composite: float      # 0-100, exactly what compute_weighted_composite returns
+    coverage: float       # 0-1: weight of the scored dimensions / weight of all dimensions
+
+
+def composite_and_coverage(
+    dimensions: JobScoringDimensions, weights: Dict[str, int]
+) -> CompositeResult:
+    """The composite (unchanged computation) plus its coverage: the share of the job's total
+    weight that sits on dimensions with a non-null score. 1.0 means every weighted dimension
+    was scored; 0.6 means the composite rests on 60% of what the recruiter asked for."""
+    total = sum(max(0, int(weights.get(_WEIGHT_KEYS[d], 0) or 0)) for d in _DIMENSIONS)
+    scored = sum(
+        max(0, int(weights.get(_WEIGHT_KEYS[d], 0) or 0))
+        for d in _DIMENSIONS if getattr(dimensions, d).score is not None
+    )
+    coverage = round(scored / total, 4) if total > 0 else 0.0
+    return CompositeResult(_composite(dimensions, weights), coverage)
+
+
 def compute_weighted_composite(
     dimensions: JobScoringDimensions, weights: Dict[str, int]
 ) -> float:
     """sum(score_i * weight_i) / sum(weight_i) over dimensions that have a
     non-null score. Computed here (not trusted from the model) so the number
     is auditable and provably tied to THIS job's weights."""
+    return _composite(dimensions, weights)
+
+
+def _composite(dimensions: JobScoringDimensions, weights: Dict[str, int]) -> float:
     pairs = [
         (dimensions.resume.score, weights.get("resume_weight", 0)),
         (dimensions.github.score, weights.get("github_weight", 0)),
