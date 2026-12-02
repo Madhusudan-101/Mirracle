@@ -208,10 +208,12 @@ def provision_template(assessment_id: str, template: str) -> None:
     library = {}
     if wanted:
         rows = (
-            db_client.table("oa_problems").select("id, title, statement_html, active, validated")
+            db_client.table("oa_problems").select("id, title, statement_html, active, validated, company_id")
             .in_("id", wanted).execute().data or []
         )
-        library = {r["id"]: r for r in rows if r.get("active") and r.get("validated")}
+        # Templates only ever use the platform library, never a company's own problem.
+        library = {r["id"]: r for r in rows
+                   if r.get("active") and r.get("validated") and r.get("company_id") is None}
 
     for pos, sec in enumerate(template_sections(template), start=1):
         section = _first(
