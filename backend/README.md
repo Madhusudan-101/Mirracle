@@ -140,9 +140,21 @@ Admin Portal
   4. Code execution: set `OA_JUDGE_BACKEND=piston` + `OA_PISTON_URL` (see `deploy/piston/README.md`),
      then `python scripts/check_judge.py`. Without it candidates can open the OA but can't Run/Submit.
   5. Optional email: `RESEND_API_KEY`, `OA_EMAIL_FROM`, `APP_BASE_URL`.
+  6. Company-authored problems, weighted tests, per-problem limits and question pools: apply
+     `db/online_assessment_authoring_migration.sql` after the other OA files (additive, safe to
+     re-run; it marks the platform library 'validated' and sets visible examples to weight 0, so
+     re-run it if you load the seed afterwards, or load the seed with `seed_problems.py`, which sets
+     both). Companies create problems with `POST /company/oa/problems`: they send test INPUTS and a
+     Python reference solution (other languages optional); the server runs the reference in the
+     judge to produce every expected output and applies a quality gate (8+ tests, 2-3 visible,
+     3+ hidden, no duplicates). Validation only ever runs on the Piston backend — with any other
+     backend it answers 503 — and is limited per company per day (`OA_VALIDATE_DAILY_LIMIT`,
+     default 30; needs `db/llm_usage_migration.sql`). Scoring is weighted:
+     points × weight of passed tests / weight of all tests.
 
   Tests: `python tests/test_candidate_oa.py` and `python tests/test_oa_coding_and_company.py`
-  (the latter runs the real judge, so it needs `python3` and `node` on PATH).
+  (the latter runs the real judge, so it needs `python3` and `node` on PATH). The authoring,
+  scoring and pool tests are part of the pytest suite (`tests/integration/test_oa_*.py`).
 
   Regenerating the library from the leetcode_OA clone: `scripts/oa_import/` —
   `extract_problems.mjs` (handler → plain tests) then `build_seed.py` (sanitise + validate against
