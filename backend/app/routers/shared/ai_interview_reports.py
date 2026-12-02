@@ -113,6 +113,11 @@ class AiInterviewReportIn(BaseModel):
     # three headline scores, and which scores were dropped for lack of a real quote.
     score_evidence: Dict[str, str] = Field(default_factory=dict)
     not_assessed: List[str] = Field(default_factory=list, max_length=60)
+    # The structured grading ran grader_runs times; grader_spread is max minus min of the runs'
+    # overall scores (null with a single run) and low_grader_agreement says the runs disagreed.
+    grader_spread: Optional[float] = Field(default=None, ge=0, le=100)
+    grader_runs: Optional[int] = Field(default=None, ge=1, le=10)
+    low_grader_agreement: bool = False
 
 
 def _queue_rescore(background_tasks: BackgroundTasks, invite_id: str) -> None:
@@ -177,6 +182,9 @@ def ingest_ai_interview_report(
         "score_evidence": {k: str(v)[:600] for k, v in body.score_evidence.items()
                            if k in ("overall", "technical", "communication")},
         "not_assessed": [str(x)[:120] for x in body.not_assessed],
+        "grader_spread": body.grader_spread,
+        "grader_runs": body.grader_runs,
+        "low_grader_agreement": body.low_grader_agreement,
     }
 
     try:

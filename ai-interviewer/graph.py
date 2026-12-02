@@ -26,7 +26,9 @@ from plans import (
     to_ten as _to_ten,
     weighted_overall,
 )
-from grading import anchor_scores
+from concurrent.futures import ThreadPoolExecutor
+
+from grading import aggregate_runs, anchor_scores, grader_runs
 from reporting import submit_report
 
 load_dotenv(".env.local")
@@ -269,45 +271,65 @@ def create_workflow(
             "transcript": qa_block,
             "duration_seconds": int(time.monotonic() - started_at),
         }
-        # 1) Scores + lists (structured). One retry: Gemini returns transient
-        #    429/503s fairly often and this is the last step of the interview.
-        for attempt in (1, 2):
-            try:
-                graded = report_llm.with_structured_output(InterviewScores).invoke(
-                    [system, HumanMessage(content=scores_prompt)]
-                )
-                # Any score whose quote can't be found in the transcript becomes None (Not Assessed).
-                anchored, dropped = anchor_scores(graded.model_dump(), qa_block)
-                payload.update(
-                    overall_score=_score100(anchored["overall_score"]),
-                    technical_score=_score100(anchored["technical_score"]),
-                    communication_score=_score100(anchored["communication_score"]),
-                    score_evidence={
-                        k: anchored[f"{k}_evidence"] for k in ("overall", "technical", "communication")
-                        if anchored[f"{k}_score"] is not None
-                    },
-                    not_assessed=dropped,
-                    strengths=graded.strengths,
-                    weaknesses=graded.weaknesses,
-                    red_flags=graded.red_flags,
-                    per_question=[{**q, "score": _to_ten(q["score"])} for q in anchored["per_question"]],
-                    final_recommendation=graded.final_recommendation or None,
-                )
-                if plan.competencies:
-                    # Names, weights and order come from the rubric (the company's, or the practice
-                    # track's preset). The overall score is the weighted average computed here, so the
-                    # model cannot re-weight what the rubric asks for.
-                    scored = score_competencies(plan.competencies, anchored["competency_scores"])
-                    payload["competency_scores"] = scored
-                    overall = weighted_overall(scored)
-                    if overall is not None:
-                        payload["overall_score"] = overall
-                break
-            except Exception:
-                print(f"Structured grading failed (attempt {attempt}/2):")
-                traceback.print_exc()
-                if attempt == 1:
-                    time.sleep(2)
+        # 1) Scores + lists (structured). The grading call runs GRADER_RUNS times (default 3) and the
+        #    runs are combined with a median per score, which damps the model's run-to-run noise.
+        #    Each run has its own retry (Gemini returns transient 429/503s fairly often and this is the
+        #    last step of the interview). A run that still fails is skipped; one success is enough.
+        def grade_once(n: int) -> dict | None:
+            for attempt in (1, 2):
+                try:
+                    graded = report_llm.with_structured_output(InterviewScores).invoke(
+                        [system, HumanMessage(content=scores_prompt)]
+                    )
+                    # Any score whose quote can't be found in the transcript becomes None (Not Assessed).
+                    anchored, dropped = anchor_scores(graded.model_dump(), qa_block)
+                    run = {
+                        "graded": graded, "anchored": anchored, "dropped": dropped,
+                        "overall": _score100(anchored["overall_score"]),
+                        "technical": _score100(anchored["technical_score"]),
+                        "communication": _score100(anchored["communication_score"]),
+                        # Names, weights and order come from the rubric (the company's, or the practice
+                        # track's preset), so the model cannot add, rename or re-weight a competency.
+                        "competencies": (score_competencies(plan.competencies, anchored["competency_scores"])
+                                         if plan.competencies else []),
+                    }
+                    return run
+                except Exception:
+                    print(f"Structured grading run {n} failed (attempt {attempt}/2):")
+                    traceback.print_exc()
+                    if attempt == 1:
+                        time.sleep(2)
+            return None
+
+        n_runs = grader_runs()
+        with ThreadPoolExecutor(max_workers=n_runs) as pool:
+            runs = [r for r in pool.map(grade_once, range(1, n_runs + 1)) if r is not None]
+        if len(runs) < n_runs:
+            print(f"Structured grading: {len(runs)} of {n_runs} runs succeeded")
+        if runs:
+            agg = aggregate_runs(runs, has_competencies=bool(plan.competencies))
+            rep_run = runs[agg["representative"]]
+            graded, anchored = rep_run["graded"], rep_run["anchored"]
+            payload.update(
+                overall_score=agg["overall"],
+                technical_score=agg["technical"],
+                communication_score=agg["communication"],
+                score_evidence={
+                    k: anchored[f"{k}_evidence"] for k in ("overall", "technical", "communication")
+                    if agg[k] is not None and anchored.get(f"{k}_score") is not None
+                },
+                not_assessed=agg["not_assessed"],
+                grader_spread=agg["grader_spread"],
+                grader_runs=agg["grader_runs"],
+                low_grader_agreement=agg["low_grader_agreement"],
+                strengths=graded.strengths,
+                weaknesses=graded.weaknesses,
+                red_flags=graded.red_flags,
+                per_question=[{**q, "score": _to_ten(q["score"])} for q in anchored["per_question"]],
+                final_recommendation=graded.final_recommendation or None,
+            )
+            if plan.competencies:
+                payload["competency_scores"] = agg["competencies"]
 
         # 2) The written report (plain text, independent of step 1).
         for attempt in (1, 2):

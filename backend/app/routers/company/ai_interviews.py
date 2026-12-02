@@ -716,6 +716,14 @@ def result_detail(
             "report_markdown": report.get("report_markdown"),
             "transcript": report.get("transcript"),
             "duration_seconds": report.get("duration_seconds"),
+            # How trustworthy the scores are (all optional: older reports have none of this).
+            "grading": {
+                "score_evidence": report.get("score_evidence") or {},
+                "not_assessed": report.get("not_assessed") or [],
+                "grader_runs": report.get("grader_runs"),
+                "grader_spread": report.get("grader_spread"),
+                "low_grader_agreement": bool(report.get("low_grader_agreement")),
+            },
         },
         "integrity": _summarize_integrity(events),
         "integrity_events": [

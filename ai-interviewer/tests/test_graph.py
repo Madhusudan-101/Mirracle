@@ -7,6 +7,7 @@ Run from ai-interviewer/:  python -m pytest tests
 """
 import os
 import sys
+import threading
 import types
 
 import pytest
@@ -34,6 +35,8 @@ class FakeLLM:
     prompts: list = []
     bound: list = []
     grading = None
+    gradings: list = []     # when set: one entry per structured grading call, in order (an Exception is raised)
+    _lock = threading.Lock()    # the grading runs are parallel threads
     grading_prompts: list = []
     markdown = "# Report"
 
@@ -58,7 +61,11 @@ class FakeLLM:
         class _Graded:
             def invoke(self, msgs):
                 FakeLLM.grading_prompts.append(msgs[-1].content)
-                return FakeLLM.grading
+                with FakeLLM._lock:
+                    item = FakeLLM.gradings.pop(0) if FakeLLM.gradings else FakeLLM.grading
+                if isinstance(item, Exception):
+                    raise item
+                return item
 
         return _Graded()
 
@@ -80,6 +87,8 @@ def say(text):
 def fake(monkeypatch):
     FakeLLM.instances, FakeLLM.script, FakeLLM.prompts = [], [], []
     FakeLLM.bound, FakeLLM.grading_prompts, FakeLLM.markdown = [], [], "# Report"
+    FakeLLM.gradings = []
+    monkeypatch.setenv("GRADER_RUNS", "1")          # most tests grade once; the noise tests set it back to 3
     # Every score quotes the transcript (see ANSWER / run_company), so evidence anchoring keeps it.
     FakeLLM.grading = graph.InterviewScores(
         overall_score=2, overall_evidence="hash and shard the keys", technical_score=7,
@@ -295,3 +304,82 @@ def test_practice_with_a_preset_uses_the_same_weighted_competency_overall(fake):
     assert payload["overall_score"] == 70.0                    # (90*50 + 50*50) / 100, not the model's 2/10
     prompt = FakeLLM.grading_prompts[0]
     assert "- API design (weight 50%)" in prompt and "competency_scores" in prompt
+
+
+# ═══ several grading runs ═══════════════════════════════════════════
+def grading(a, b, overall_evidence="hash and shard the keys"):
+    return graph.InterviewScores(
+        overall_score=5, overall_evidence=overall_evidence,
+        competency_scores=[graph.CompetencyGrade(name="System design", score=a, evidence="hash and shard the keys"),
+                           graph.CompetencyGrade(name="Communication", score=b,
+                                                 evidence="explain trade-offs with diagrams")])
+
+
+def grade(fake_sent, rubric=RUBRIC, domain="custom", **kw):
+    _, generate_report = graph.create_workflow(room_name="r", initial_domain=domain, rubric=rubric, **kw)
+    generate_report(domain, QA)
+    (payload,) = fake_sent
+    return payload
+
+
+def test_grading_runs_three_times_by_default_and_uses_the_median_per_competency(fake, monkeypatch):
+    monkeypatch.delenv("GRADER_RUNS", raising=False)
+    FakeLLM.gradings = [grading(6, 9), grading(8, 4), grading(7, 7)]
+    payload = grade(fake)
+    structured = [p for p in FakeLLM.grading_prompts if "Return the scores" in p]
+    assert len(structured) == 3
+    assert [c["score"] for c in payload["competency_scores"]] == [70.0, 70.0]
+    assert payload["overall_score"] == 70.0 and payload["grader_runs"] == 3
+    assert payload["grader_spread"] == 8.0 and payload["low_grader_agreement"] is False
+
+
+def test_low_agreement_between_runs_is_flagged_in_the_report(fake, monkeypatch):
+    monkeypatch.delenv("GRADER_RUNS", raising=False)
+    FakeLLM.gradings = [grading(9, 9), grading(5, 5), grading(7, 7)]
+    payload = grade(fake)
+    assert payload["grader_spread"] == 40.0 and payload["low_grader_agreement"] is True
+    assert payload["overall_score"] == 70.0
+
+
+def test_a_failed_run_is_skipped_and_the_rest_are_used(fake, monkeypatch):
+    monkeypatch.delenv("GRADER_RUNS", raising=False)
+    boom = RuntimeError("503 UNAVAILABLE")
+    # The runs are parallel, so the script does not depend on which thread takes which entry: the first
+    # three calls take [ok, boom, boom]; the two failing runs retry and take [ok, boom]. Two runs end
+    # up with a score, one fails both attempts.
+    FakeLLM.gradings = [grading(6, 6), boom, boom, grading(8, 8), boom]
+    payload = grade(fake)
+    assert payload["grader_runs"] == 2 and payload["overall_score"] == 70.0
+    assert payload["grader_spread"] == 20.0 and payload["low_grader_agreement"] is True
+
+
+def test_one_successful_run_is_enough(fake, monkeypatch):
+    monkeypatch.delenv("GRADER_RUNS", raising=False)
+    boom = RuntimeError("429")
+    FakeLLM.gradings = [boom, boom, boom, boom, grading(8, 6), boom]
+    payload = grade(fake)
+    assert payload["grader_runs"] == 1 and payload["overall_score"] == 72.0
+    assert payload["grader_spread"] is None and payload["low_grader_agreement"] is False
+
+
+def test_when_every_run_fails_the_report_still_goes_out_without_scores(fake, monkeypatch):
+    monkeypatch.delenv("GRADER_RUNS", raising=False)
+    FakeLLM.gradings = [RuntimeError("503")] * 6
+    payload = grade(fake)
+    assert "overall_score" not in payload and "grader_runs" not in payload
+    assert payload["report_markdown"] == "# Report"
+
+
+def test_a_run_may_retry_once_before_it_counts_as_failed(fake):
+    FakeLLM.gradings = [RuntimeError("503"), grading(8, 6)]        # GRADER_RUNS=1: fails, retries, succeeds
+    payload = grade(fake)
+    assert payload["grader_runs"] == 1 and payload["overall_score"] == 72.0
+
+
+def test_practice_without_a_preset_uses_the_median_of_the_models_overall(fake, monkeypatch):
+    monkeypatch.delenv("GRADER_RUNS", raising=False)
+    q = "hash and shard the keys"
+    FakeLLM.gradings = [graph.InterviewScores(overall_score=s, overall_evidence=q) for s in (6, 9, 7)]
+    payload = grade(fake, rubric=None, domain="dsa")
+    assert "competency_scores" not in payload
+    assert payload["overall_score"] == 70.0 and payload["grader_spread"] == 30.0 and payload["low_grader_agreement"]

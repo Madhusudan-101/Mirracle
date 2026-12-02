@@ -207,3 +207,29 @@ def test_report_is_kept_when_the_grading_columns_do_not_exist_yet(env, world, sc
     inv = finish_interview(env, world, score_evidence={"overall": "Q1 A1"})
     row = env.db.one("ai_voice_interview_reports", room_id=room_of(env, inv["id"]))
     assert calls == ["rejected"] and row["overall_score"] == 71 and "score_evidence" not in row
+
+
+def test_grader_agreement_is_stored_and_shown_to_the_company(env, world, scoring):
+    inv = finish_interview(env, world, grader_runs=3, grader_spread=22.5, low_grader_agreement=True,
+                           score_evidence={"overall": "Q1 A1"}, not_assessed=["technical"])
+    row = env.db.one("ai_voice_interview_reports", room_id=room_of(env, inv["id"]))
+    assert (row["grader_runs"], row["grader_spread"], row["low_grader_agreement"]) == (3, 22.5, True)
+    detail = env.client.get(f"{BASE}/{world.template['id']}/results/{inv['id']}", headers=world.hr).json()
+    assert detail["report"]["grading"] == {
+        "score_evidence": {"overall": "Q1 A1"}, "not_assessed": ["technical"],
+        "grader_runs": 3, "grader_spread": 22.5, "low_grader_agreement": True}
+
+
+def test_older_reports_without_grading_fields_still_read_fine(env, world, scoring):
+    inv = finish_interview(env, world)
+    detail = env.client.get(f"{BASE}/{world.template['id']}/results/{inv['id']}", headers=world.hr).json()
+    assert detail["report"]["grading"]["low_grader_agreement"] is False
+    assert detail["report"]["grading"]["grader_spread"] is None
+
+
+def test_bad_grader_numbers_are_refused(env, world, scoring):
+    invite(env, world.hr, world.template["id"], "ada@x.dev")
+    inv = env.db.one("ai_interview_invites", template_id=world.template["id"])
+    assert start(env, world.ch, inv["id"]).status_code == 200
+    assert report(env, room_of(env, inv["id"]), grader_spread=-5).status_code == 422
+    assert report(env, room_of(env, inv["id"]), grader_runs=0).status_code == 422
