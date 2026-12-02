@@ -280,7 +280,8 @@ test.describe("peer interviews: security", () => {
     const own = await (await request.post(`${API}/candidate/peer-session-token`, { data: { room_id: room }, headers: a.auth })).json();
     const page = await a.ctx.newPage();
     await page.goto(`${PM}/?room=someone-elses-room-1&init=1&private=0#token=${encodeURIComponent(own.token)}`);
-    await expect(page.getByText(/not allowed in this meeting/i)).toBeVisible({ timeout: 20_000 });
+    // The room page explains the refusal (a toast repeats its first sentence, so match the page's own text).
+    await expect(page.getByText(/not allowed in this meeting\. Open it again from your Mirracle dashboard/i)).toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole("heading", { name: "Get ready" })).toHaveCount(0);
     // consent endpoint will not record a Yes for someone who is not in the session
     const outsider = await login(request, "hr@e2e.dev", "company");
