@@ -312,7 +312,10 @@ def parse_scoring_output(raw: str, available: Dict[str, bool]) -> JobScoringResu
         result = JobScoringResult.model_validate_json(raw)
     except ValidationError as exc:
         raise ScoringValidationError(f"Model output failed schema validation: {exc}") from exc
-    missing = [d for d in _DIMENSIONS if available.get(d) and getattr(result.dimensions, d).score is None]
+    # The interview number is always set in code (force_interview_score), so the model
+    # leaving it empty is not an error.
+    missing = [d for d in _DIMENSIONS
+               if d != "interview" and available.get(d) and getattr(result.dimensions, d).score is None]
     if missing:
         raise ScoringValidationError(f"Model returned no score for available dimension(s): {', '.join(missing)}")
     return result
@@ -323,6 +326,22 @@ def parse_scoring_output(raw: str, available: Dict[str, bool]) -> JobScoringResu
 _PRACTICE_NOTE = "Practice AI interviews only (not an interview run by this company)."
 _COMPANY_NOTE = "From this company's own AI interview for this job."
 _INTERVIEW_NOTES = {"practice_average": _PRACTICE_NOTE, "company_interview": _COMPANY_NOTE}
+
+
+def force_interview_score(
+    result: JobScoringResult, interview_signal: Optional[Dict[str, Any]]
+) -> JobScoringResult:
+    """The interview number is never the model's. With a signal (company interview or
+    practice average) the score is the signal's score and the source is recorded; with
+    none it is null, whatever the model returned. The model's rationale text is kept."""
+    current = result.dimensions.interview
+    if interview_signal and interview_signal.get("score") is not None:
+        score = int(round(max(0.0, min(100.0, float(interview_signal["score"])))))
+        forced = current.model_copy(update={"score": score, "source": interview_signal.get("source")})
+    else:
+        forced = current.model_copy(update={"score": None, "source": None})
+    dims = result.dimensions.model_copy(update={"interview": forced})
+    return result.model_copy(update={"dimensions": dims})
 
 
 @dataclass(frozen=True)
@@ -352,6 +371,8 @@ def finalize_scoring(
     dimension is forced to null with a fixed rationale — even if the model
     returned a number for it — and the composite is recomputed from the
     available dimensions only, with their weights renormalized to 100."""
+    if available.get("interview") and interview_signal:
+        result = force_interview_score(result, interview_signal)
     dims = result.dimensions.model_copy(deep=True)
     unavailable: List[str] = []
     for dim in _DIMENSIONS:
@@ -480,7 +501,9 @@ async def score_application(
     for attempt in range(1, _MAX_VALIDATION_ATTEMPTS + 1):
         raw = await _generate_raw(client, contents, config)
         try:
-            return parse_scoring_output(raw, available)
+            result = parse_scoring_output(raw, available)
+            # The model writes only the interview rationale; the number comes from the data.
+            return force_interview_score(result, mock_interview_signal if available.get("interview") else None)
         except ScoringValidationError as exc:
             last_error = exc
             logger.warning("Job scoring output invalid (attempt %d/%d): %s",

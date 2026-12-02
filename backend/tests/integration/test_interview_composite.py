@@ -83,6 +83,10 @@ def test_company_interview_report_triggers_a_rescore_that_uses_it(env, world, sc
     assert signal["integrity_flag_count"] == 0 and signal["completed_at"]
     assert scoring.calls[0]["available"]["interview"] is True
     a = analysis(env, world)
+    # The stand-in model said 55; the stored interview score is the interview's own 82 ...
+    assert a["analysis_json"]["dimensions"]["interview"]["score"] == 82
+    # ... and it drives the composite: (80*40 + 60*20 + 50*20 + 82*20) / 100.
+    assert a["weighted_composite"] == 70.4
     assert a["analysis_json"]["dimensions"]["interview"]["source"] == "company_interview"
     assert a["analysis_json"]["dimensions"]["interview"]["rationale"].startswith("From this company's own AI interview")
     # The re-score never moves the candidate backwards in the hiring flow.
@@ -127,6 +131,7 @@ def test_without_a_company_interview_the_practice_average_is_used(env, world, sc
     asyncio.run(svc.run_scoring_for_application(world.app["id"], rescore=True))
     signal = scoring.calls[-1]["mock_interview_signal"]
     assert signal["source"] == "practice_average" and signal["score"] == 61
+    assert analysis(env, world)["analysis_json"]["dimensions"]["interview"]["score"] == 61
     assert analysis(env, world)["analysis_json"]["dimensions"]["interview"]["source"] == "practice_average"
 
 

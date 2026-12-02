@@ -180,3 +180,49 @@ def test_composite_is_identical_across_four_runs_with_the_same_model_output(monk
     assert len({o.weighted_composite for o in outcomes}) == 1
     assert len({o.weight_coverage_pct for o in outcomes}) == 1
     assert outcomes[0].weighted_composite == round((83 * 40 + 61 * 20 + 47 * 20) / 80, 2)
+
+
+# ── the interview number is set in code, never by the model ─────────
+
+COMPANY_SIGNAL = {"score": 82, "source": "company_interview", "competency_scores": [],
+                  "integrity_flag_count": 0, "completed_at": "2026-12-01T10:00:00Z"}
+
+
+def test_model_returned_interview_score_is_overwritten_by_the_signal():
+    result = A.parse_scoring_output(model_json(interview=99), {**AV, "interview": True})
+    forced = A.force_interview_score(result, COMPANY_SIGNAL)
+    assert forced.dimensions.interview.score == 82 and forced.dimensions.interview.source == "company_interview"
+    assert forced.dimensions.interview.rationale == "r"                    # the model's text is kept
+    assert A.force_interview_score(result, SIGNAL).dimensions.interview.score == 70
+
+
+def test_without_interview_data_the_score_is_null_whatever_the_model_said():
+    result = A.parse_scoring_output(model_json(interview=99), AV)
+    assert A.force_interview_score(result, None).dimensions.interview.score is None
+    out = A.finalize_scoring(result, W, AV)                                # interview unavailable
+    assert out.result.dimensions.interview.score is None
+
+
+def test_the_model_may_leave_the_interview_empty_when_it_is_available():
+    result = A.parse_scoring_output(model_json(interview=None), {**AV, "interview": True})
+    assert result.dimensions.interview.score is None                       # no validation error
+
+
+def test_composite_uses_the_forced_interview_score():
+    av = {**AV, "interview": True}
+    out = A.finalize_scoring(A.parse_scoring_output(model_json(interview=10), av), W, av,
+                             interview_signal=COMPANY_SIGNAL)
+    assert out.result.dimensions.interview.score == 82
+    assert out.weighted_composite == round((80 * 40 + 60 * 20 + 50 * 20 + 82 * 10) / 90, 2)
+
+
+def test_score_application_overwrites_the_interview_after_the_model_responds(monkeypatch):
+    _install(monkeypatch, [model_json(interview=99)])
+    av = {**AV, "interview": True}
+    r = asyncio.run(A.score_application(
+        resume_text="Python dev", portfolio_metrics=PORTFOLIO_ALL, prior_resume_audit={},
+        job={"title": "Backend", "description": "APIs"}, required_skills=["python"], weights=W,
+        available=av, mock_interview_signal=COMPANY_SIGNAL))
+    assert r.dimensions.interview.score == 82 and r.dimensions.interview.source == "company_interview"
+    _install(monkeypatch, [model_json(interview=99)])
+    assert _score(AV).dimensions.interview.score is None                   # no interview data
