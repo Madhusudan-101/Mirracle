@@ -215,6 +215,19 @@ def test_only_validated_problems_can_be_added_to_an_assessment(oa):
 
 # ── clone / edit / delete ───────────────────────────────────────────
 
+def test_clone_of_a_rejected_own_problem_keeps_its_inputs_editable(oa):
+    bad = create(oa, reference_solutions={"python": "def sum_list(nums):\n    return nums[99]\n"}).json()
+    copy = oa.client.post(f"{URL}/{bad['id']}/clone").json()
+    assert copy["tests"] == [] and len(copy["validation_report"]["cases"]) == 9
+
+
+def test_candidate_problem_loader_never_carries_the_validation_report(oa):
+    from app.routers.candidate.assessment import load_problems
+    p = create(oa).json()
+    assert "validation_report" in oa.db.store["oa_problems"][0]
+    assert "validation_report" not in load_problems([p["id"]])[p["id"]]
+
+
 def test_clone_platform_and_own_problems(oa):
     seed_platform_problem(oa.db)
     c = oa.client.post(f"{URL}/two-sum/clone").json()

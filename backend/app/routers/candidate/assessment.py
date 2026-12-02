@@ -734,7 +734,9 @@ def load_problems(problem_ids: List[str]) -> Dict[str, dict]:
         .data
         or []
     )
-    out = {r["id"]: {**r, "examples": []} for r in rows}
+    # validation_report (company problems) lists every hidden input and output: never carried
+    # into anything built for a candidate.
+    out = {r["id"]: {**{k: v for k, v in r.items() if k != "validation_report"}, "examples": []} for r in rows}
     for t in visible:
         if t["problem_id"] in out:
             out[t["problem_id"]]["examples"].append(t)
