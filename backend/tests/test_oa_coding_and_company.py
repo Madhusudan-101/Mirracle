@@ -209,12 +209,14 @@ check("run: empty source → 422", client.post(RUN, json={"language": "python", 
 check("run is not stored", "oa_submissions" not in db.store or not db.store["oa_submissions"])
 
 r = client.post(SUB, json={"language": "python", "source": PARTIAL_PY}).json()
-check("submit: partial credit, hidden detail withheld", r["verdict"] == "wrong_answer" and r["passed"] == 3 and r["total"] == 5 and r["hidden_passed"] == 1 and r["hidden_total"] == 3 and r["score"] == 60.0, r)
+# Weighted scoring: visible examples weigh 0, hidden tests 1 -> 1 of 3 hidden = 33.33 (was 3/5 cases = 60).
+check("submit: partial credit, hidden detail withheld", r["verdict"] == "wrong_answer" and r["passed"] == 3 and r["total"] == 5 and r["hidden_passed"] == 1 and r["hidden_total"] == 3 and r["score"] == 33.33
+      and r["passed_weight"] == 1 and r["total_weight"] == 3, r)
 check("submit response exposes visible cases only", len(r["cases"]) == 2 and not leaks(__import__("json").dumps(r)), leaks(str(r)))
 r = client.post(SUB, json={"language": "python", "source": GOOD_PY}).json()
 check("submit: full marks", r["verdict"] == "accepted" and r["score"] == 100.0 and r["passed"] == 5 and r["submissions_left"] == 2, r)
 r = client.post(SUB, json={"language": "python", "source": PARTIAL_PY}).json()
-check("a worse resubmission is stored", len(db.store["oa_submissions"]) == 3 and r["score"] == 60.0)
+check("a worse resubmission is stored", len(db.store["oa_submissions"]) == 3 and r["score"] == 33.33)
 r = client.post(SUB, json={"language": "javascript", "source": GOOD_JS})
 check("4th submission allowed, 5th blocked by the cap", r.status_code == 200 and client.post(SUB, json={"language": "python", "source": GOOD_PY}).status_code == 429)
 
