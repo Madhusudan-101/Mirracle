@@ -19,7 +19,7 @@ import os
 from datetime import datetime, timezone
 from typing import Any, List, Optional
 
-from fastapi import APIRouter, Header, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from pydantic import BaseModel, Field
 
 from ...crud import get_company_names, get_profiles_basic
@@ -92,9 +92,26 @@ class AiInterviewReportIn(BaseModel):
     competency_scores: List[CompetencyScoreIn] = Field(default_factory=list, max_length=8)
 
 
+def _queue_rescore(background_tasks: BackgroundTasks, invite_id: str) -> None:
+    """A finished company interview is new evidence for the candidate's job score:
+    re-score the matching application in the background. Best effort only: any
+    failure here is logged and never affects the report submission."""
+    try:
+        from ...services.candidate.application_scoring_service import (
+            find_application_for_interview_invite, run_scoring_for_application,
+        )
+        rows = db_client.table("ai_interview_invites").select("*").eq("id", invite_id).limit(1).execute().data or []
+        application_id = find_application_for_interview_invite(rows[0]) if rows else None
+        if application_id:
+            background_tasks.add_task(run_scoring_for_application, application_id, True)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not queue a re-score for interview invite %s", invite_id)
+
+
 @router.post("/ai-interview-reports", status_code=201)
 def ingest_ai_interview_report(
     body: AiInterviewReportIn,
+    background_tasks: BackgroundTasks,
     authorization: Optional[str] = Header(None),
 ) -> dict:
     _verify_secret(authorization)
@@ -163,6 +180,8 @@ def ingest_ai_interview_report(
                 _notify_finished(inv, partial=body.partial)
         except Exception:  # noqa: BLE001
             logger.exception("ai_interview_invites completion update failed")
+        if not body.partial:
+            _queue_rescore(background_tasks, invite_id)
 
     return {"ok": True, "id": (res.data or [{}])[0].get("id")}
 

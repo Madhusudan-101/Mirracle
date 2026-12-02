@@ -191,14 +191,14 @@ def test_company_interviews_and_other_students_are_excluded(monkeypatch):
     assert S.get_mock_interview_signal("x") is None
     _with(monkeypatch, [_s(95, domain="custom", i=0), _s(60, domain="web_dev", i=1)])
     out = S.get_mock_interview_signal("x")
-    assert out["score"] == 60 and out["attempts_counted"] == 1 and out["source"] == "practice"
+    assert out["score"] == 60 and out["attempts_counted"] == 1 and out["source"] == "practice_average"
 
 
 def test_single_session_is_low_confidence(monkeypatch):
     _with(monkeypatch, [_s(90)])
     out = S.get_mock_interview_signal("x")
     assert out == {"score": 90, "confidence": "low", "attempts_counted": 1,
-                   "most_recent_at": "2026-01-30T00:00:00Z", "source": "practice"}
+                   "most_recent_at": "2026-01-30T00:00:00Z", "source": "practice_average"}
 
 
 def test_tight_cluster_is_high_and_wide_spread_is_low(monkeypatch):

@@ -155,7 +155,7 @@ def test_practice_interview_report_feeds_the_interview_dimension(env, world, sco
 
     assert scoring.last_kw["available"]["interview"] is True
     assert scoring.last_kw["mock_interview_signal"]["score"] == 70           # not the company interview's 99
-    assert scoring.last_kw["mock_interview_signal"]["source"] == "practice"
+    assert scoring.last_kw["mock_interview_signal"]["source"] == "practice_average"
     an = env.db.one("application_analyses", student_id="cand-1")
     assert an["unavailable_dimensions"] == ["assessment"] and an["weight_coverage_pct"] == 90.0
     assert an["analysis_json"]["dimensions"]["assessment"]["score"] is None   # forced, whatever the model said

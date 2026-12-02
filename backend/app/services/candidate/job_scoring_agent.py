@@ -56,7 +56,9 @@ _MODEL_CANDIDATES: List[str] = [
 # candidate has completed AI Interview Studio sessions.
 # v3: data availability decided in code and enforced after the model answers;
 # temperature 0; strict output schema.
-MODEL_VERSION_LABEL = "job-scoring-v3"
+# v4: dimensions.interview comes from the company's own AI interview for the job
+# when there is one (else the practice average), and records its source.
+MODEL_VERSION_LABEL = "job-scoring-v4"
 
 _DIMENSIONS = ("resume", "github", "leetcode", "interview", "assessment")
 
@@ -91,6 +93,10 @@ class DimensionScore(_Strict):
         default_factory=list,
         description="Concrete signals from the resume / portfolio that back this score.",
     )
+    # Set by the server, never by the model (it is not in _RESPONSE_SCHEMA). For the
+    # interview dimension: "company_interview" or "practice_average". Older stored
+    # analyses simply do not have it.
+    source: Optional[str] = Field(default=None, description="Where the score came from (server-set).")
 
 
 class SkillsMatch(_Strict):
@@ -189,11 +195,13 @@ SYSTEM_INSTRUCTION = (
     "2. dimensions.github — 0-100 from the verified GitHub metrics (project depth, activity, "
     "relevance to the JD's stack).\n"
     "3. dimensions.leetcode — 0-100 from verified LeetCode/Codeforces DSA signal.\n"
-    "4. dimensions.interview — when available, it comes from the PRACTICE INTERVIEW SIGNAL "
-    "block: score should be approximately its aggregated score, and the rationale MUST state "
-    "the attempt count and confidence level (e.g. 'Based on 5 completed practice interviews, "
-    "medium confidence'). These are the candidate's own practice sessions, NOT an interview "
-    "run by this company — never describe them as a company interview result.\n"
+    "4. dimensions.interview - when available, it comes from the INTERVIEW SIGNAL block. The "
+    "block says whether it is THIS company's own AI interview for this job or the candidate's "
+    "practice average. Use its score; the server sets the final number in code. For a company "
+    "interview, the rationale should summarise the competency results it lists. For a practice "
+    "average, the rationale MUST state the attempt count and confidence level (e.g. 'Based on "
+    "5 completed practice interviews, medium confidence') and must never describe it as a "
+    "company interview result.\n"
     "5. dimensions.assessment — scored only when marked AVAILABLE.\n"
     "For an UNAVAILABLE dimension, set score to null and rationale to 'No data.'\n\n"
     "skills_match — compare the JD's required skills against everything credible in the resume "
@@ -208,6 +216,33 @@ SYSTEM_INSTRUCTION = (
     "recruiter_verdict.recommendation must be exactly one of: advance, consider, hold, reject.\n"
     "Never wrap the JSON in prose or markdown fences."
 )
+
+
+def interview_signal_text(signal: Dict[str, Any]) -> str:
+    """The INTERVIEW SIGNAL block for the prompt (company interview or practice average)."""
+    if signal.get("source") == "company_interview":
+        comps = "\n".join(
+            f"    - {c.get('name')}: {c.get('score') if c.get('score') is not None else 'not assessed'}"
+            f" (weight {c.get('weight')})"
+            for c in (signal.get("competency_scores") or [])
+        ) or "    (none recorded)"
+        return (
+            "INTERVIEW SIGNAL (source: company_interview - THIS company's own AI interview for this "
+            "job, graded against the company's rubric; use this as the basis for dimensions.interview):\n"
+            f"  overall_score: {signal.get('score')}\n"
+            f"  completed_at: {signal.get('completed_at')}\n"
+            f"  competency_scores:\n{comps}\n"
+        )
+    return (
+        "INTERVIEW SIGNAL (source: practice_average - recency-weighted aggregate of the candidate's "
+        "own COMPLETED AI Interview Studio PRACTICE sessions; general interviewing ability, not "
+        "job-specific and not an interview run by this company; use this as the basis for "
+        "dimensions.interview):\n"
+        f"  aggregated_score: {signal.get('score')}\n"
+        f"  confidence: {signal.get('confidence')}\n"
+        f"  completed_sessions_counted: {signal.get('attempts_counted')}\n"
+        f"  most_recent_at: {signal.get('most_recent_at')}\n"
+    )
 
 
 def _truncate(text: str, limit: int = 12000) -> str:
@@ -286,6 +321,8 @@ def parse_scoring_output(raw: str, available: Dict[str, bool]) -> JobScoringResu
 # ── Server-side enforcement ──────────────────────────────────────────
 
 _PRACTICE_NOTE = "Practice AI interviews only (not an interview run by this company)."
+_COMPANY_NOTE = "From this company's own AI interview for this job."
+_INTERVIEW_NOTES = {"practice_average": _PRACTICE_NOTE, "company_interview": _COMPANY_NOTE}
 
 
 @dataclass(frozen=True)
@@ -308,7 +345,8 @@ def weight_coverage(weights: Dict[str, int], available: Dict[str, bool]) -> floa
 
 
 def finalize_scoring(
-    result: JobScoringResult, weights: Dict[str, int], available: Dict[str, bool]
+    result: JobScoringResult, weights: Dict[str, int], available: Dict[str, bool],
+    interview_signal: Optional[Dict[str, Any]] = None,
 ) -> ScoringOutcome:
     """Apply the code's decision to the model's answer. Every unavailable
     dimension is forced to null with a fixed rationale — even if the model
@@ -325,11 +363,17 @@ def finalize_scoring(
                 rationale="No data for this dimension — excluded from the score.",
                 evidence=[],
             ))
-        elif dim == "interview" and not current.rationale.startswith(_PRACTICE_NOTE):
-            # The only interview data scoring sees is the candidate's own practice
-            # sessions; say so in the stored result, whatever the model wrote.
+        elif dim == "interview":
+            # Say in the stored result where the interview number came from, whatever the
+            # model wrote. Without a signal (older callers) it can only be practice data.
+            source = (interview_signal or {}).get("source") or "practice_average"
+            note = _INTERVIEW_NOTES.get(source, _PRACTICE_NOTE)
+            rationale = current.rationale
+            if not rationale.startswith(note):
+                rationale = f"{note} {rationale}".strip()
             setattr(dims, dim, current.model_copy(update={
-                "rationale": f"{_PRACTICE_NOTE} {current.rationale}".strip(),
+                "rationale": rationale,
+                "source": source if interview_signal else current.source,
             }))
     enforced = result.model_copy(update={"dimensions": dims})
     return ScoringOutcome(
@@ -421,16 +465,7 @@ async def score_application(
     ]
 
     if mock_interview_signal and available.get("interview"):
-        contents.append(
-            "PRACTICE INTERVIEW SIGNAL (recency-weighted aggregate of the candidate's own "
-            "COMPLETED AI Interview Studio PRACTICE sessions — general interviewing ability, "
-            "not job-specific and not an interview run by this company; use this as the "
-            "basis for dimensions.interview):\n"
-            f"  aggregated_score: {mock_interview_signal.get('score')}\n"
-            f"  confidence: {mock_interview_signal.get('confidence')}\n"
-            f"  completed_sessions_counted: {mock_interview_signal.get('attempts_counted')}\n"
-            f"  most_recent_at: {mock_interview_signal.get('most_recent_at')}\n"
-        )
+        contents.append(interview_signal_text(mock_interview_signal))
 
     config = genai_types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,

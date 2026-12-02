@@ -21,6 +21,11 @@ Orchestrates one job-scoped scoring run for a single application:
 Runs in a FastAPI BackgroundTask so the Apply request returns immediately
 with status='scoring'. Every failure path sets status to 'scoring_failed'
 (never left at 'scoring') and never leaves a half-written analysis.
+
+dimensions.interview uses this company's own AI interview for the job when
+one is complete (company_interview_signal.py), else the practice average
+(interview_signal_service.py). A finished company interview report triggers a
+re-score (rescore=True), which never moves the application's status backwards.
 """
 
 from __future__ import annotations
@@ -33,6 +38,7 @@ from postgrest.exceptions import APIError
 from ...deps import db_client
 from . import job_scoring_agent
 from .job_scoring_agent import available_dimensions, finalize_scoring, score_application
+from .company_interview_signal import get_company_interview_signal
 from .interview_signal_service import get_mock_interview_signal
 from .resume_history_service import load_previous_analysis
 from ...crud import (
@@ -87,45 +93,63 @@ def _get_job_scoring_model_version_id() -> Optional[str]:
         return None
 
 
-async def run_scoring_for_application(application_id: str) -> None:
-    """Entry point for the BackgroundTask. Self-contained: logs and resets
-    status on any failure, raises nothing."""
+def interview_signal_for(application: dict) -> Optional[dict]:
+    """The interview evidence for dimensions.interview, best first:
+      1. this company's own AI interview for this job (source "company_interview"),
+      2. the candidate's practice average (source "practice_average"),
+      3. None: the interview dimension stays null."""
+    company = get_company_interview_signal(application["student_id"], application["job_id"], application["id"])
+    if company:
+        return company
+    return get_mock_interview_signal(application["student_id"])
+
+
+# Statuses that a re-score may move to 'scored'. Anything later in the hiring flow
+# (shortlisted, in_interview, hired, rejected) is the company's decision and stays.
+_RESCORE_PROMOTES = ("applied", "scoring", "scoring_failed")
+
+
+async def run_scoring_for_application(application_id: str, rescore: bool = False) -> None:
+    """Entry point for the BackgroundTask. Self-contained: logs and records the
+    failure, raises nothing.
+
+    rescore=True is used when new evidence arrives later (a company interview
+    report). It replaces the analysis but never moves an application backwards:
+    the status is left alone (only applied / scoring / scoring_failed become
+    'scored'), and a failed re-score keeps the previous analysis and status."""
     app_row = get_application(application_id)
     if not app_row:
-        logger.warning("Scoring skipped — application %s not found.", application_id)
+        logger.warning("Scoring skipped: application %s not found.", application_id)
         return
+
+    def fail(message: str, *args: object) -> None:
+        logger.error(message, *args)
+        if not rescore:
+            set_application_status(application_id, SCORING_FAILED)
 
     try:
         job = get_job(app_row["job_id"])
         weights = get_job_weights(app_row["job_id"])
         if not job or not weights:
-            logger.error(
-                "Scoring aborted for application %s — job or job_weights missing.",
-                application_id,
-            )
-            set_application_status(application_id, SCORING_FAILED)
+            fail("Scoring aborted for application %s: job or job_weights missing.", application_id)
             return
 
         prev = load_previous_analysis(app_row["student_id"])
         if prev is None:
-            logger.error(
-                "Scoring aborted for application %s — student %s has no resume analysis.",
-                application_id, app_row["student_id"],
-            )
-            set_application_status(application_id, SCORING_FAILED)
+            fail("Scoring aborted for application %s: student %s has no resume analysis.",
+                 application_id, app_row["student_id"])
             return
 
-        set_application_status(application_id, "scoring")
+        if not rescore:
+            set_application_status(application_id, "scoring")
 
         required_skills = get_job_skill_names(app_row["job_id"])
-        # Practice-interview signal (None when the student has no completed,
-        # scored practice interview — dimensions.interview is then unavailable).
-        mock_interview_signal = get_mock_interview_signal(app_row["student_id"])
+        interview_signal = interview_signal_for(app_row)
         # Decided here, from the data, BEFORE the model is called.
         available = available_dimensions(
             resume_text=prev.resume_text,
             portfolio_metrics=prev.portfolio,
-            mock_interview_signal=mock_interview_signal,
+            mock_interview_signal=interview_signal,
         )
         result = await score_application(
             resume_text=prev.resume_text,
@@ -135,9 +159,9 @@ async def run_scoring_for_application(application_id: str) -> None:
             required_skills=required_skills,
             weights=weights,
             available=available,
-            mock_interview_signal=mock_interview_signal,
+            mock_interview_signal=interview_signal,
         )
-        outcome = finalize_scoring(result, weights, available)
+        outcome = finalize_scoring(result, weights, available, interview_signal=interview_signal)
         composite = outcome.weighted_composite
 
         weights_snapshot = {
@@ -162,15 +186,39 @@ async def run_scoring_for_application(application_id: str) -> None:
             "unavailable_dimensions": outcome.unavailable_dimensions,
         })
 
-        set_application_status(application_id, "scored")
+        current = (get_application(application_id) or app_row).get("status") if rescore else None
+        if not rescore or current in _RESCORE_PROMOTES:
+            set_application_status(application_id, "scored")
         logger.info(
-            "Scored application %s (job %s, student %s): composite=%.2f coverage=%.0f%% p=%d",
-            application_id, app_row["job_id"], app_row["student_id"],
+            "%s application %s (job %s, student %s): composite=%.2f coverage=%.0f%% p=%d interview=%s",
+            "Re-scored" if rescore else "Scored", application_id, app_row["job_id"], app_row["student_id"],
             composite, outcome.weight_coverage_pct, outcome.result.placement_probability,
+            (interview_signal or {}).get("source"),
         )
-    except Exception:  # noqa: BLE001 — background task must never bubble
-        logger.exception("Scoring failed for application %s — marking '%s'.", application_id, SCORING_FAILED)
+    except Exception:  # noqa: BLE001 - background task must never bubble
+        logger.exception("Scoring failed for application %s (rescore=%s).", application_id, rescore)
+        if rescore:
+            return          # keep the previous analysis and status
         try:
             set_application_status(application_id, SCORING_FAILED)
         except Exception:  # noqa: BLE001
             logger.exception("Could not reset status for application %s.", application_id)
+
+
+def find_application_for_interview_invite(invite: dict) -> Optional[str]:
+    """The application a company interview invite belongs to, or None.
+    invite.application_id when the company invited from the applicant list;
+    otherwise the student's application to the template's job."""
+    if invite.get("application_id"):
+        return invite["application_id"]
+    if not invite.get("student_id") or not invite.get("template_id"):
+        return None
+    tpl = (db_client.table("ai_interview_templates").select("job_id, company_id")
+           .eq("id", invite["template_id"]).limit(1).execute().data or [])
+    if not tpl or not tpl[0].get("job_id"):
+        return None
+    apps = (db_client.table("applications").select("id, company_id")
+            .eq("student_id", invite["student_id"]).eq("job_id", tpl[0]["job_id"]).limit(1).execute().data or [])
+    if not apps or apps[0].get("company_id") != tpl[0].get("company_id"):
+        return None
+    return apps[0]["id"]

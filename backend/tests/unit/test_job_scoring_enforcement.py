@@ -10,7 +10,7 @@ from app.services.candidate import job_scoring_agent as A
 
 W = dict(resume_weight=40, github_weight=20, leetcode_weight=20, interview_weight=10, assessment_weight=10)
 PORTFOLIO_ALL = {"github": {"login": "c"}, "leetcode": {"total_solved": 120}, "codeforces": None}
-SIGNAL = {"score": 70, "confidence": "medium", "attempts_counted": 3, "most_recent_at": "2026-11-30", "source": "practice"}
+SIGNAL = {"score": 70, "confidence": "medium", "attempts_counted": 3, "most_recent_at": "2026-11-30", "source": "practice_average"}
 
 
 def model_json(resume=80, github=60, leetcode=50, interview=99, assessment=99, probability=72, **extra):
@@ -158,7 +158,7 @@ def test_scoring_call_uses_temperature_zero_and_states_availability(monkeypatch)
     assert call.config.temperature == 0.0
     prompt = "\n".join(call.contents)
     assert "interview: UNAVAILABLE" in prompt and "github: AVAILABLE" in prompt
-    assert "PRACTICE INTERVIEW SIGNAL" not in prompt          # interview unavailable -> signal not sent
+    assert "INTERVIEW SIGNAL" not in prompt                   # interview unavailable -> signal not sent
 
 
 def test_invalid_output_is_retried_once_then_succeeds(monkeypatch):

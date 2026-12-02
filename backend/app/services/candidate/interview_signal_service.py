@@ -77,7 +77,7 @@ def get_mock_interview_signal(student_id: str) -> Optional[dict]:
     Returns: {"score": int (0-100, the reports' overall_score scale),
               "confidence": "low"|"medium"|"high",
               "attempts_counted": int, "most_recent_at": str,
-              "source": "practice"}
+              "source": "practice_average"}
     """
     try:
         reports = (
@@ -132,7 +132,7 @@ def get_mock_interview_signal(student_id: str) -> Optional[dict]:
         "confidence": confidence,
         "attempts_counted": len(scores),
         "most_recent_at": str(scored[0]["created_at"]),
-        "source": "practice",
+        "source": "practice_average",
     }
 
 
