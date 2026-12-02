@@ -152,3 +152,11 @@ def test_unreached_competencies_do_not_count_against_the_candidate():
     assert weighted_overall([{"score": None, "weight": 10}]) is None
     assert weighted_overall([]) is None
     assert weighted_overall([{"score": 50.0, "weight": 0}]) is None
+
+
+def test_a_practice_track_takes_the_backends_preset_competencies():
+    preset = [{"name": "Problem solving", "weight": 30}, {"name": "Data structures", "weight": 70}]
+    p = build_plan("dsa", practice_rubric=preset)
+    assert p.custom is False and [c["name"] for c in p.competencies] == ["Problem solving", "Data structures"]
+    assert p.topics == plans.QUESTION_TOPICS["dsa"]                       # same questions as before
+    assert build_plan("dsa").competencies == []                           # no preset: unchanged

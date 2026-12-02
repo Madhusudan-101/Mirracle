@@ -197,9 +197,14 @@ def build_plan(
     role_title: str = "",
     company_name: str = "",
     level: str = "",
+    practice_rubric: Any = None,
 ) -> Optional[Plan]:
     """The interview plan for a built-in track, or for a company rubric when one is given.
-    Returns None when neither applies (e.g. no domain chosen yet)."""
+    Returns None when neither applies (e.g. no domain chosen yet).
+
+    practice_rubric: the backend's preset competencies for a practice track (rubric.py
+    PRESETS). With it, a practice interview is graded per competency and its overall is the
+    same weighted average as a company interview. Without it (no preset) nothing changes."""
     competencies = coerce_rubric(rubric)
     if domain == "custom" or (domain is None and competencies):
         if not competencies:
@@ -224,6 +229,7 @@ def build_plan(
             label=DOMAIN_LABELS[domain],
             topics=QUESTION_TOPICS[domain],
             knowledge=DOMAIN_KNOWLEDGE[domain],
+            competencies=coerce_rubric(practice_rubric) if practice_rubric else [],
         )
     return None
 

@@ -156,3 +156,54 @@ def test_another_companys_interview_never_counts(env, world, scoring):
     assert report(env, room_of(env, inv["id"]), overall_score=99).status_code == 201
     from app.services.candidate.company_interview_signal import get_company_interview_signal
     assert get_company_interview_signal("stu-1", world.job["id"], world.app["id"]) is None
+
+
+# ── grading audit (evidence anchoring) and practice presets ────────
+
+def test_practice_sessions_carry_the_tracks_preset_rubric_company_sessions_do_not(env, world):
+    import json
+    from ai_interview_support import CAND, FakeLK
+    from app.services.ai_interview.rubric import PRESETS
+    r = env.client.post(f"{CAND}/session", headers=world.ch, json={"domain": "web_dev", **consents()})
+    assert r.status_code == 200, r.text
+    meta = json.loads(FakeLK.created[-1].metadata)
+    assert meta["practice_rubrics"] == {"web_dev": PRESETS["web_dev"]["competencies"]}
+    invite(env, world.hr, world.template["id"], application_ids=[world.app["id"]])
+    inv = env.db.one("ai_interview_invites", template_id=world.template["id"])
+    assert start(env, world.ch, inv["id"]).status_code == 200
+    company_meta = json.loads(FakeLK.created[-1].metadata)
+    assert "practice_rubrics" not in company_meta and company_meta["rubric"]
+
+
+def test_evidence_and_not_assessed_scores_are_stored(env, world, scoring):
+    inv = finish_interview(env, world, overall_score=None, technical_score=70,
+                           score_evidence={"technical": "Sharded by hash.", "bogus": "x"},
+                           not_assessed=["overall", "communication"])
+    row = env.db.one("ai_voice_interview_reports", room_id=room_of(env, inv["id"]))
+    assert row["score_evidence"] == {"technical": "Sharded by hash."}
+    assert row["not_assessed"] == ["overall", "communication"] and row["overall_score"] is None
+
+
+def test_report_is_kept_when_the_grading_columns_do_not_exist_yet(env, world, scoring, monkeypatch):
+    import app.routers.shared.ai_interview_reports as rep
+    real = env.db.table
+    calls = []
+
+    def table(name):
+        q = real(name)
+        if name != "ai_voice_interview_reports":
+            return q
+        original = q.execute
+
+        def execute():
+            if q.op == "upsert" and "score_evidence" in (q.payload or {}):
+                calls.append("rejected")
+                raise rep.APIError({"message": "column score_evidence does not exist", "code": "PGRST204",
+                                    "hint": None, "details": None})
+            return original()
+        q.execute = execute
+        return q
+    monkeypatch.setattr(rep.db_client, "table", table)
+    inv = finish_interview(env, world, score_evidence={"overall": "Q1 A1"})
+    row = env.db.one("ai_voice_interview_reports", room_id=room_of(env, inv["id"]))
+    assert calls == ["rejected"] and row["overall_score"] == 71 and "score_evidence" not in row

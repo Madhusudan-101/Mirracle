@@ -38,6 +38,7 @@ from ...crud import get_company_names
 from ...deps import db_client, require_candidate_role
 from ...services.ai_interview.invites import effective_status, parse_ts
 from ...services.ai_interview.people import company_owner_email
+from ...services.ai_interview.rubric import PRESETS
 from ...services.notifications import ai_interview_emails
 
 logger = logging.getLogger(__name__)
@@ -518,6 +519,10 @@ async def start_session(
             # Frozen now: editing the template later never changes this interview.
             "rubric": template.get("rubric") or [],
         })
+    elif domain in PRESETS:
+        # Practice is graded per competency with the track's preset rubric, the same weighted
+        # method as a company interview. The questions themselves do not change.
+        metadata["practice_rubrics"] = {domain: PRESETS[domain]["competencies"]}
 
     try:
         from livekit import api  # imported lazily so the app boots without the package

@@ -63,6 +63,11 @@ class FakeLLM:
         return _Graded()
 
 
+# A recorded answer that the stand-in grading's evidence quotes come from.
+ANSWER = "I would hash and shard the keys, and I explain trade-offs with diagrams."
+QA = [{"question": "q", "answer": ANSWER}]
+
+
 def record(q="Q", a="A"):
     return AIMessage(content="", tool_calls=[{"name": "record_answer_tool", "args": {"question": q, "answer": a}, "id": "t1"}])
 
@@ -75,11 +80,15 @@ def say(text):
 def fake(monkeypatch):
     FakeLLM.instances, FakeLLM.script, FakeLLM.prompts = [], [], []
     FakeLLM.bound, FakeLLM.grading_prompts, FakeLLM.markdown = [], [], "# Report"
+    # Every score quotes the transcript (see ANSWER / run_company), so evidence anchoring keeps it.
     FakeLLM.grading = graph.InterviewScores(
-        overall_score=2, technical_score=7, communication_score=6, strengths=["clear"],
+        overall_score=2, overall_evidence="hash and shard the keys", technical_score=7,
+        technical_evidence="hash and shard the keys", communication_score=6,
+        communication_evidence="explain trade-offs with diagrams", strengths=["clear"],
         final_recommendation="Hire",
-        competency_scores=[graph.CompetencyGrade(name="System design", score=8, evidence="Sharded by hash."),
-                           graph.CompetencyGrade(name="Communication", score=6, evidence="Clear.")])
+        competency_scores=[graph.CompetencyGrade(name="System design", score=8, evidence="hash and shard the keys"),
+                           graph.CompetencyGrade(name="Communication", score=6,
+                                                 evidence="explain trade-offs with diagrams")])
     monkeypatch.setattr(graph, "ChatGoogleGenerativeAI", FakeLLM)
     monkeypatch.setattr(graph.time, "sleep", lambda s: None)
     sent = []
@@ -101,8 +110,8 @@ def run_company(sent, **over):
     wf, _ = graph.create_workflow(**kw)
     FakeLLM.script = [say("Tell me about yourself."),
                       record("intro?", "I build APIs."), say("How would you design a URL shortener?"),
-                      record("design?", "Hash and shard."), say("How do you explain trade-offs?"),
-                      record("comm?", "With diagrams."), say("Any questions for me?"),
+                      record("design?", "I would hash and shard the keys."), say("How do you explain trade-offs?"),
+                      record("comm?", "I explain trade-offs with diagrams."), say("Any questions for me?"),
                       record("closing?", "None.")]
     replies = [turn(wf, "t")]
     for _ in range(4):
@@ -145,7 +154,7 @@ def test_finishing_a_company_interview_reports_rubric_scores_and_a_weighted_over
     # The model said 2/10 overall; the company's weights decide: (80*60 + 60*40) / 100.
     assert payload["overall_score"] == 72.0
     assert payload["final_recommendation"] == "Hire" and payload["report_markdown"] == "# Report"
-    assert payload["competency_scores"][0]["evidence"] == "Sharded by hash."
+    assert payload["competency_scores"][0]["evidence"] == "hash and shard the keys"
     # The closing exchange is not graded as a technical answer.
     assert "closing?" not in payload["transcript"] and "design?" in payload["transcript"]
     # The candidate is told it went to the hiring team, and not promised a report they will not get.
@@ -164,10 +173,11 @@ def test_the_grading_prompt_carries_the_rubric_and_asks_for_per_competency_score
 
 def test_an_unreached_competency_is_left_out_of_the_overall(fake):
     FakeLLM.grading = graph.InterviewScores(
-        overall_score=9, competency_scores=[graph.CompetencyGrade(name="System design", score=7, evidence="ok")])
+        overall_score=9, overall_evidence="hash and shard the keys",
+        competency_scores=[graph.CompetencyGrade(name="System design", score=7, evidence="hash and shard the keys")])
     wf, generate_report = graph.create_workflow(
         room_name="r", initial_domain="custom", rubric=RUBRIC, role_title="Backend Engineer", company_name="Acme")
-    generate_report("custom", [{"question": "q", "answer": "a"}], True)  # candidate left early
+    generate_report("custom", QA, True)  # candidate left early
     (payload,) = fake
     assert payload["partial"] is True
     assert [c["score"] for c in payload["competency_scores"]] == [70.0, None]
@@ -177,10 +187,10 @@ def test_an_unreached_competency_is_left_out_of_the_overall(fake):
 
 def test_the_model_cannot_add_rename_or_reweight_competencies(fake):
     FakeLLM.grading = graph.InterviewScores(competency_scores=[
-        graph.CompetencyGrade(name="Hidden gem", score=10, evidence="made up"),
-        graph.CompetencyGrade(name="communication", score=10, evidence="x")])
+        graph.CompetencyGrade(name="Hidden gem", score=10, evidence="hash and shard the keys"),
+        graph.CompetencyGrade(name="communication", score=10, evidence="explain trade-offs with diagrams")])
     _, generate_report = graph.create_workflow(room_name="r", initial_domain="custom", rubric=RUBRIC)
-    generate_report("custom", [{"question": "q", "answer": "a"}])
+    generate_report("custom", QA)
     (payload,) = fake
     assert [c["name"] for c in payload["competency_scores"]] == ["System design", "Communication"]
     assert [c["weight"] for c in payload["competency_scores"]] == [60, 40]
@@ -208,7 +218,7 @@ def test_practice_track_behaves_as_before(fake):
 
 def test_practice_report_has_no_competency_scores_and_keeps_the_models_overall(fake):
     wf, generate_report = graph.create_workflow(room_name="p1", initial_domain="web_dev")
-    generate_report("web_dev", [{"question": "q", "answer": "a"}])
+    generate_report("web_dev", QA)
     (payload,) = fake
     assert "competency_scores" not in payload
     assert payload["overall_score"] == 20.0                   # the model's own 2/10
@@ -241,3 +251,47 @@ def test_unknown_domains_are_ignored(fake):
     FakeLLM.script = [say("Which domain?")]
     turn(wf, "t")
     assert "select_domain_tool" in FakeLLM.prompts[0]
+
+
+
+# ═══ evidence anchoring and practice presets ════════════════════════
+PRESET = [{"name": "Browser and network fundamentals", "weight": 50}, {"name": "API design", "weight": 50}]
+
+
+def test_the_grading_prompt_demands_a_verbatim_quote_for_every_score(fake):
+    run_company(fake)
+    prompt = FakeLLM.grading_prompts[0]
+    assert "Every score must include a verbatim quote from the transcript" in prompt
+    assert "If there is no relevant moment, leave the score empty" in prompt
+
+
+def test_scores_without_a_real_quote_become_not_assessed(fake):
+    FakeLLM.grading = graph.InterviewScores(
+        overall_score=9, overall_evidence="designed a planet-scale cache",              # invented
+        technical_score=8, technical_evidence="hash and shard the keys",
+        communication_score=7, communication_evidence="",                               # no quote
+        per_question=[graph.QuestionFeedback(question="q", score=8, evidence="totally made up words here")])
+    _, generate_report = graph.create_workflow(room_name="p1", initial_domain="dsa")
+    generate_report("dsa", QA)
+    (payload,) = fake
+    assert payload["overall_score"] is None and payload["communication_score"] is None
+    assert payload["technical_score"] == 80.0
+    assert payload["per_question"][0]["score"] is None
+    assert payload["score_evidence"] == {"technical": "hash and shard the keys"}
+    assert payload["not_assessed"] == ["overall", "communication", "question 1"]
+
+
+def test_practice_with_a_preset_uses_the_same_weighted_competency_overall(fake):
+    FakeLLM.grading = graph.InterviewScores(
+        overall_score=2, overall_evidence="hash and shard the keys",
+        competency_scores=[
+            graph.CompetencyGrade(name="Browser and network fundamentals", score=9, evidence="hash and shard the keys"),
+            graph.CompetencyGrade(name="API design", score=5, evidence="explain trade-offs with diagrams")])
+    _, generate_report = graph.create_workflow(room_name="p1", initial_domain="web_dev",
+                                               practice_rubrics={"web_dev": PRESET})
+    generate_report("web_dev", QA)
+    (payload,) = fake
+    assert [c["score"] for c in payload["competency_scores"]] == [90.0, 50.0]
+    assert payload["overall_score"] == 70.0                    # (90*50 + 50*50) / 100, not the model's 2/10
+    prompt = FakeLLM.grading_prompts[0]
+    assert "- API design (weight 50%)" in prompt and "competency_scores" in prompt

@@ -17,9 +17,10 @@ import hmac
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
+from postgrest.exceptions import APIError
 from pydantic import BaseModel, Field
 
 from ...crud import get_company_names, get_profiles_basic
@@ -66,6 +67,24 @@ def _notify_finished(inv: dict, *, partial: bool) -> None:
         logger.exception("finish notifications failed")
 
 
+# PostgREST codes for "that column does not exist" (a migration that wasn't run yet).
+_MISSING_COLUMN_CODES = {"PGRST204", "42703"}
+_GRADING_COLUMNS = ("score_evidence", "not_assessed", "grader_spread", "grader_runs", "low_grader_agreement")
+
+
+def _upsert_report(row: dict):
+    """Upsert the report. If the grading-audit columns are missing (the migration wasn't
+    run yet), store the report without them rather than losing it."""
+    try:
+        return db_client.table("ai_voice_interview_reports").upsert(row, on_conflict="room_id").execute()
+    except APIError as e:
+        if getattr(e, "code", None) not in _MISSING_COLUMN_CODES:
+            raise
+        logger.warning("Grading audit columns missing (run db/ai_interview_grading_migration.sql): %s", e)
+        base = {k: v for k, v in row.items() if k not in _GRADING_COLUMNS}
+        return db_client.table("ai_voice_interview_reports").upsert(base, on_conflict="room_id").execute()
+
+
 class CompetencyScoreIn(BaseModel):
     """One rubric competency as graded by the agent. Lenient on purpose: a model that
     answers on a 0-10 scale or leaves a score out must not make the whole report fail."""
@@ -90,6 +109,10 @@ class AiInterviewReportIn(BaseModel):
     transcript: Optional[str] = None
     duration_seconds: Optional[int] = None
     competency_scores: List[CompetencyScoreIn] = Field(default_factory=list, max_length=8)
+    # Evidence anchoring (ai-interviewer/grading.py): the transcript quote behind each of the
+    # three headline scores, and which scores were dropped for lack of a real quote.
+    score_evidence: Dict[str, str] = Field(default_factory=dict)
+    not_assessed: List[str] = Field(default_factory=list, max_length=60)
 
 
 def _queue_rescore(background_tasks: BackgroundTasks, invite_id: str) -> None:
@@ -149,10 +172,16 @@ def ingest_ai_interview_report(
         # A company interview belongs to the hiring team: the candidate does not see its report.
         "candidate_visible": not sess[0].get("invite_id"),
     }
+    # Grading audit fields (db/ai_interview_grading_migration.sql).
+    grading = {
+        "score_evidence": {k: str(v)[:600] for k, v in body.score_evidence.items()
+                           if k in ("overall", "technical", "communication")},
+        "not_assessed": [str(x)[:120] for x in body.not_assessed],
+    }
 
     try:
         # room_id is unique, so the agent retrying the webhook updates in place.
-        res = db_client.table("ai_voice_interview_reports").upsert(row, on_conflict="room_id").execute()
+        res = _upsert_report({**row, **grading})
     except Exception as e:
         logger.exception("ai_interview_reports upsert failed")
         raise HTTPException(status_code=500, detail=f"Insert failed: {e}")
