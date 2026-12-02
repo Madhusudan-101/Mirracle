@@ -4,6 +4,12 @@
                    not scored. Shows the candidate real output.
   POST .../submit  ALL tests (visible + hidden). Stored in oa_submissions and
                    scored; only the best submission per question counts.
+                   Score = points x (weight of passed tests) / (weight of all
+                   tests). Visible examples weigh 0 by default, so passing only
+                   the examples the candidate can already see earns nothing.
+
+Every judge call uses the problem's own limits (oa_problems.time_limit_ms /
+memory_mb; the judge's defaults when unset).
 
 Both endpoints are bound to the attempt: the question must belong to the
 candidate's CURRENT section and that section must still be open on the server
@@ -74,6 +80,8 @@ class SubmitOut(RunOut):
     submission_id: Optional[str] = None
     passed: int = 0
     total: int = 0
+    passed_weight: float = 0
+    total_weight: float = 0
     hidden_passed: int = 0
     hidden_total: int = 0
     score: float = 0
@@ -116,8 +124,30 @@ def _current_question(application_id: str, question_id: str, user: dict) -> tupl
     return settled, question, problem
 
 
+def test_weight(test: dict) -> float:
+    """A test's share of the score. Rows written before weights existed: visible 0, hidden 1."""
+    w = test.get("weight")
+    if w is None:
+        return 0.0 if test.get("is_visible") else 1.0
+    return max(0.0, float(w))
+
+
+def weighted_score(points: int, tests: List[dict], outcomes: List[oa_judge.CaseOutcome]) -> tuple[float, float, float]:
+    """(score, passed_weight, total_weight). A problem whose tests all weigh 0
+    awards nothing rather than dividing by zero."""
+    weights = [test_weight(t) for t in tests]
+    total_w = sum(weights)
+    passed_w = sum(w for w, o in zip(weights, outcomes) if o.status == "pass")
+    if total_w <= 0:
+        if tests:
+            log.warning("OA problem %s has a total test weight of 0 — no points can be awarded.",
+                        tests[0].get("problem_id", "?"))
+        return 0.0, round(passed_w, 4), 0.0
+    return round(points * passed_w / total_w, 2), round(passed_w, 4), round(total_w, 4)
+
+
 def _tests(problem_id: str, *, visible_only: bool) -> List[dict]:
-    q = db_client.table("oa_problem_tests").select("position, args, expected, is_visible").eq("problem_id", problem_id)
+    q = db_client.table("oa_problem_tests").select("position, args, expected, is_visible, weight").eq("problem_id", problem_id)
     if visible_only:
         q = q.eq("is_visible", True)
     return q.order("position", desc=False).execute().data or []
@@ -130,7 +160,8 @@ def _run_judge(problem: dict, language: str, source: str, cases: List[dict]) -> 
         raise HTTPException(status_code=422, detail="Write some code first.")
     try:
         return oa_judge.judge(language, source, problem["function_name"], cases,
-                              problem.get("compare") or "exact", oa_signature.signature_for(problem))
+                              problem.get("compare") or "exact", oa_signature.signature_for(problem),
+                              oa_judge.limits_for(problem))
     except oa_judge.JudgeBusy:
         raise HTTPException(status_code=503, detail="The code runner is busy. Try again in a few seconds.")
     except oa_judge.JudgeUnavailable as e:
@@ -214,7 +245,7 @@ def submit_route(
     total = len(tests)
     passed = sum(1 for o in run.outcomes if o.status == "pass")
     points = int(question["points"])
-    score = round(points * passed / total, 2) if total else 0.0
+    score, passed_weight, total_weight = weighted_score(points, tests, run.outcomes)
 
     visible_idx = [i for i, t in enumerate(tests) if t["is_visible"]]
     visible_cases = [
@@ -233,6 +264,8 @@ def submit_route(
             "verdict": verdict,
             "passed": passed,
             "total": total,
+            "passed_weight": passed_weight,
+            "total_weight": total_weight,
             "score": score,
             "results": [c.model_dump() for c in visible_cases],
         }).execute()
@@ -252,6 +285,8 @@ def submit_route(
         submission_id=(saved or {}).get("id"),
         passed=passed,
         total=total,
+        passed_weight=passed_weight,
+        total_weight=total_weight,
         hidden_passed=hidden_passed,
         hidden_total=hidden_total,
         score=score,
