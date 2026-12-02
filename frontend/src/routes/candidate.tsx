@@ -1,5 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   Activity,
   ArrowUpRight,
@@ -26,7 +26,6 @@ import {
   Target,
   TerminalSquare,
   Users,
-  Video,
   X as CloseIcon,
   Zap,
 } from "lucide-react";
@@ -45,6 +44,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -182,6 +182,8 @@ function derivePeerStats(reports: PeerReport[]): PeerStats {
 
 // ---------- component ----------
 
+type DashboardTab = "overview" | "jobs" | "analyzer" | "practice" | "ai-interview" | "dna";
+
 function CandidatePortal() {
   const [tab, setTab] = useState("overview");
   // An AI interview invitation email links to /candidate?ai_interview_invite=<id>.
@@ -197,7 +199,20 @@ function CandidatePortal() {
       /* no URL to read */
     }
   }, []);
-  const hideForAi = tab === "ai-interview" ? "mt-0 hidden" : "mt-0";
+  // Tabs that stay mounted (forceMount, to keep their state) are hidden unless active.
+  const tabClass = (value: DashboardTab) => (tab === value ? "mt-0" : "mt-0 hidden");
+  const contentRef = useRef<HTMLDivElement>(null);
+  // Opening a tab from a card on the Overview: switch, then bring the new tab into view.
+  const openTab = (value: DashboardTab) => {
+    setTab(value);
+    requestAnimationFrame(() => {
+      const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      contentRef.current?.scrollIntoView?.({
+        behavior: reduce ? "auto" : "smooth",
+        block: "start",
+      });
+    });
+  };
   const [settingsOpen, setSettingsOpen] = useState(false);
   const navigate = useNavigate();
   useCandidateGuard();
@@ -338,27 +353,29 @@ function CandidatePortal() {
               })}
             </TabsList>
 
-            {/* Tab bodies */}
-            <div className="pt-6 pb-12">
-              {/* forceMount keeps these sections visible even when inactive, which would bury the AI
-                  Interview tab at the bottom of the page. Hide them only while it is open. */}
-              <TabsContent value="overview" className={hideForAi} forceMount>
-                <OverviewTab onOpenAiInterview={() => setTab("ai-interview")} />
+            {/* Tab bodies: exactly one is visible. */}
+            <div ref={contentRef} className="scroll-mt-4 pt-6 pb-12">
+              {/* forceMount keeps a tab's local state while another tab is open (Overview's loaded
+                  data and dialogs, the Analyzer's file / in-flight analysis / results, Practice's
+                  fetched recommendations); tabClass hides it unless it is the active tab. */}
+              <TabsContent value="overview" className={tabClass("overview")} forceMount>
+                <OverviewTab onOpenTab={openTab} />
               </TabsContent>
               <TabsContent value="jobs" className="mt-0">
                 <JobsTab />
               </TabsContent>
-              <TabsContent value="analyzer" className={hideForAi} forceMount>
+              <TabsContent value="analyzer" className={tabClass("analyzer")} forceMount>
                 <AnalyzerTab />
               </TabsContent>
-              <TabsContent value="practice" className={hideForAi} forceMount>
+              <TabsContent value="practice" className={tabClass("practice")} forceMount>
                 <PracticeTab />
               </TabsContent>
               {/* No forceMount: unmounting an inactive tab tears down the live room. */}
               <TabsContent value="ai-interview" className="mt-0">
                 <AiInterviewTab />
               </TabsContent>
-              <TabsContent value="dna" className={hideForAi} forceMount>
+              {/* No forceMount: Skill DNA only derives from the persisted resume analysis. */}
+              <TabsContent value="dna" className="mt-0">
                 <TechDnaTab />
               </TabsContent>
             </div>
@@ -373,7 +390,7 @@ function CandidatePortal() {
 
 // ---------- Overview ----------
 
-function OverviewTab({ onOpenAiInterview }: { onOpenAiInterview: () => void }) {
+function OverviewTab({ onOpenTab }: { onOpenTab: (tab: DashboardTab) => void }) {
   const session = useAuthStore((s) => s.session);
   const [peerModalOpen, setPeerModalOpen] = useState(false);
   // "How was your session?" for a meeting: opened by ending the session here, by a link from PeerMeet's
@@ -516,7 +533,7 @@ function OverviewTab({ onOpenAiInterview }: { onOpenAiInterview: () => void }) {
               title="AI Interview"
               body="Adaptive mocks, honest feedback."
               status="Live"
-              onClick={onOpenAiInterview}
+              onClick={() => onOpenTab("ai-interview")}
             />
             {activePeerRoom ? (
               <ActivePeerRoomCard
@@ -579,28 +596,25 @@ function OverviewTab({ onOpenAiInterview }: { onOpenAiInterview: () => void }) {
               />
             )}
             <ModuleCard
-              icon={Video}
-              title="Expert Interview"
-              body="Book seniors from real hiring loops."
-              status="Beta"
-            />
-            <ModuleCard
               icon={FileText}
               title="Resume Analyzer"
               body="ATS score, gaps, rewrites for the role."
               status="Live"
+              onClick={() => onOpenTab("analyzer")}
             />
             <ModuleCard
               icon={TerminalSquare}
               title="LeetCode Practice"
               body="Company-wise DSA sets and timed rounds."
               status="Live"
+              onClick={() => onOpenTab("practice")}
             />
             <ModuleCard
               icon={Dna}
               title="Skill DNA"
               body="What your work says you actually are."
               status="Beta"
+              onClick={() => onOpenTab("dna")}
             />
           </div>
         </div>
@@ -1328,10 +1342,28 @@ function ModuleCard({
   status: "Live" | "Beta" | "Coming soon";
   onClick?: () => void;
 }) {
+  // A card with onClick acts as a button (mouse and keyboard); one without looks static.
+  const interactive = onClick
+    ? {
+        role: "button" as const,
+        tabIndex: 0,
+        onClick,
+        onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault(); // Space would otherwise scroll the page
+            onClick();
+          }
+        },
+      }
+    : {};
   return (
     <Card
-      onClick={onClick}
-      className="group cursor-pointer p-4 transition-all hover:-translate-y-0.5 hover:border-primary/30"
+      {...interactive}
+      className={cn(
+        "group p-4",
+        onClick &&
+          "cursor-pointer transition-all hover:-translate-y-0.5 hover:border-primary/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2",
+      )}
     >
       <div className="flex items-start justify-between">
         <div className="grid h-10 w-10 place-items-center rounded-lg bg-primary/10 text-primary">
@@ -1352,7 +1384,9 @@ function ModuleCard({
       </div>
       <div className="mt-3 flex items-center justify-between">
         <div className="font-display text-sm font-semibold">{title}</div>
-        <ArrowUpRight className="h-4 w-4 text-muted-foreground group-hover:text-primary" />
+        {onClick && (
+          <ArrowUpRight className="h-4 w-4 text-muted-foreground group-hover:text-primary" />
+        )}
       </div>
       <div className="mt-1 text-xs text-muted-foreground">{body}</div>
     </Card>

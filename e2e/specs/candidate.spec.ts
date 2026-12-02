@@ -1,4 +1,24 @@
+import type { Page } from "@playwright/test";
 import { expect, test, signedIn, API, bearer } from "./helpers";
+
+// The heading that identifies each dashboard tab's body.
+const TAB_HEADINGS: Record<string, RegExp> = {
+  Overview: /^Your workspace$/,
+  Jobs: /^Job board$/,
+  Analyzer: /^Analyzer$/,
+  Practice: /Company DSA rounds/,
+  "AI Interview": /^AI Voice Interview$/,
+  "Skill DNA": /^Skill DNA$/,
+};
+
+async function expectOnlyTab(page: Page, active: string) {
+  await expect(page.getByRole("tab", { name: active })).toHaveAttribute("aria-selected", "true");
+  for (const [tab, heading] of Object.entries(TAB_HEADINGS)) {
+    const el = page.getByRole("heading", { name: heading });
+    if (tab === active) await expect(el).toBeVisible();
+    else await expect(el).toBeHidden();      // unmounted, or mounted but hidden
+  }
+}
 
 test.describe("candidate portal", () => {
   test("overview renders and every dashboard tab opens without errors", async ({ page, request, problems }) => {
@@ -8,6 +28,29 @@ test.describe("candidate portal", () => {
       await page.getByRole("tab", { name: tab }).or(page.getByRole("button", { name: tab, exact: true })).first().click();
     }
     expect(problems).toEqual([]);
+  });
+
+  test("each tab shows only its own content", async ({ page, request }) => {
+    await signedIn(page, request, "candidate");
+    await expectOnlyTab(page, "Overview");
+    for (const tab of ["Jobs", "Analyzer", "Practice", "AI Interview", "Skill DNA", "Overview"]) {
+      await page.getByRole("tab", { name: tab }).click();
+      await expectOnlyTab(page, tab);
+    }
+  });
+
+  test("overview cards open their tab, by mouse and by keyboard; the Expert card is gone", async ({ page, request }) => {
+    await signedIn(page, request, "candidate");
+    await expect(page.getByText("Expert Interview")).toHaveCount(0);
+    for (const [card, tab] of [["Resume Analyzer", "Analyzer"], ["LeetCode Practice", "Practice"], ["Skill DNA", "Skill DNA"]]) {
+      await page.getByRole("tab", { name: "Overview" }).click();
+      await page.getByRole("button", { name: new RegExp(card) }).click();
+      await expectOnlyTab(page, tab);
+    }
+    await page.getByRole("tab", { name: "Overview" }).click();
+    await page.getByRole("button", { name: /Resume Analyzer/ }).focus();
+    await page.keyboard.press("Enter");
+    await expectOnlyTab(page, "Analyzer");
   });
 
   test("job board lists the live drive with company, location and deadline", async ({ page, request }) => {
