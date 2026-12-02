@@ -17,7 +17,7 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
 )
 from .routers.college import students, drives, dashboard, shortlist, departments
-from .routers.candidate import sync, analyze, practice, peer, ai_interview
+from .routers.candidate import analyze, practice, peer, ai_interview
 from .routers.candidate import jobs as candidate_jobs
 from .routers.candidate import assessment as candidate_assessment
 from .routers.candidate import assessment_code as candidate_assessment_code
@@ -124,7 +124,6 @@ app.include_router(drives.router)
 app.include_router(dashboard.router)
 app.include_router(shortlist.router)
 app.include_router(departments.router)
-app.include_router(sync.router)
 app.include_router(analyze.router)
 app.include_router(practice.router)
 app.include_router(peer.router)

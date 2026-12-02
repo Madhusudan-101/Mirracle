@@ -6,7 +6,7 @@ hrefs behind a resume's "GitHub"/"LeetCode"/"Codeforces" icons, extracted via
 ``resume_analyzer_agent.extract_pdf_hyperlinks``).
 
 These mirror the URL-parsing heuristics already used client-side in
-``frontend/src/services/api/sync.ts`` (``extractGitHubUsername`` etc.), but
+``frontend/src/services/api/candidate/resumeAnalysis.ts`` (``extractGitHubUsername`` etc.), but
 are stricter: the inputs here are always full hrefs pulled from a PDF's link
 annotations — never raw, user-typed text — so there is no "bare username"
 fallback, and the GitHub matcher requires an EXACT 1-segment path so it can

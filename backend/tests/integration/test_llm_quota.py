@@ -1,4 +1,4 @@
-"""Integration: every route that calls an LLM (plus the external-API sync / practice routes) needs a
+"""Integration: every route that calls an LLM (plus the external-API practice route) needs a
 signed-in user, and every LLM route is metered by a per-user, per-UTC-day quota stored in the database
 (public.consume_llm_quota — emulated by FakeDB, verified against real Postgres in test_llm_quota_sql.py)."""
 from datetime import datetime, timedelta, timezone
@@ -19,10 +19,7 @@ PROTECTED_ROUTES = [
     ("post", "/candidate/applications/app-1/tailor-resume", {}),
     ("post", "/company/jobs/draft-description", {"json": {"brief": "A backend role building APIs"}}),
     ("post", "/company/ai-interviews/draft-rubric", {"json": {"role_title": "Backend"}}),
-    # External-API routes (GitHub / LeetCode / Codeforces — no LLM, login only)
-    ("post", "/api/sync/github/someone", {}),
-    ("post", "/api/sync/leetcode/someone", {}),
-    ("post", "/api/sync/codeforces/someone", {}),
+    # External-API route (LeetCode, no LLM, login only)
     ("post", "/api/practice/someone/recommendations", {}),
 ]
 
@@ -31,7 +28,6 @@ PROTECTED_ROUTES = [
 def no_outbound(monkeypatch):
     """Any model or third-party call reached during an auth test is a failure."""
     import app.routers.candidate.analyze as analyze
-    import app.routers.candidate.sync as sync
     import app.routers.candidate.practice as practice
 
     async def boom(*a, **k):
@@ -40,7 +36,6 @@ def no_outbound(monkeypatch):
     for mod, names in (
         (analyze, ("fetch_github_raw_for_analysis", "fetch_leetcode_raw_for_analysis",
                    "fetch_codeforces_raw_for_analysis", "run_analysis", "analyze_resume", "analyze_linkedin")),
-        (sync, ("fetch_github_profile", "fetch_leetcode_profile", "fetch_codeforces_profile")),
         (practice, ("fetch_leetcode_topic_tags",)),
     ):
         for n in names:
@@ -175,7 +170,7 @@ def test_cached_tailoring_run_is_free(env, monkeypatch):
     assert env.db.rows("llm_usage_daily") == []
 
 
-def test_sync_and_practice_work_with_a_token_and_are_not_metered(env, monkeypatch):
+def test_practice_works_with_a_token_and_is_not_metered(env, monkeypatch):
     import app.routers.candidate.practice as practice
 
     async def tags(username): return {"fundamental": [], "intermediate": [], "advanced": []}
@@ -184,3 +179,13 @@ def test_sync_and_practice_work_with_a_token_and_are_not_metered(env, monkeypatc
     r = env.client.post("/api/practice/someone/recommendations", headers=cand)
     assert r.status_code == 200 and r.json()["weak_topics"] == []
     assert env.db.rows("llm_usage_daily") == []
+
+
+def test_removed_profile_sync_routes_are_gone(env):
+    """The unused /api/sync/* routes were removed: they are neither served nor documented."""
+    cand = env.user("cand-1", "candidate")
+    for platform in ("github", "leetcode", "codeforces"):
+        assert env.client.post(f"/api/sync/{platform}/someone", headers=cand).status_code == 404
+    paths = env.client.get("/openapi.json").json()["paths"]
+    assert not [p for p in paths if p.startswith("/api/sync")]
+    assert "/api/v1/analyze-resume" in paths and "/api/practice/{username}/recommendations" in paths
