@@ -257,7 +257,9 @@ def clone_problem(problem_id: str, current_user: dict = Depends(require_company_
         "languages": src.get("languages") or [], "signature": src.get("signature"),
         "compare": src.get("compare") or "exact", "time_limit_ms": src.get("time_limit_ms"),
         "memory_mb": src.get("memory_mb"), "company_id": company["id"], "visibility": "private",
-        "status": "draft", "validated": False, "active": True, "validation_report": None,
+        "status": "draft", "validated": False, "active": True,
+        # An own problem's last report keeps its test inputs editable even when it had none stored.
+        "validation_report": src.get("validation_report") if own else None,
         "cloned_from": src["id"], "created_by": current_user["id"], "updated_at": _now(),
     }).execute()
     tests = db_client.table("oa_problem_tests").select("position, args, expected, is_visible, weight") \
