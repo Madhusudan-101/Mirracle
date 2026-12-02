@@ -19,6 +19,9 @@ Limits (per user, per UTC day), overridable with environment variables:
     analysis  LLM_DAILY_LIMIT_ANALYSIS  default 20   resume / LinkedIn / profile analysis
     drafts    LLM_DAILY_LIMIT_DRAFTS    default 30   cover letter + screener answers, prep plan,
                                                      resume tailoring, JD draft, rubric draft
+    oa_validate  OA_VALIDATE_DAILY_LIMIT  default 30  OA problem validation runs (executes company
+                                                     code in the judge). Counted per COMPANY: the
+                                                     caller passes the company id as the subject.
 """
 
 from __future__ import annotations
@@ -36,11 +39,13 @@ logger = logging.getLogger(__name__)
 
 ANALYSIS = "analysis"
 DRAFTS = "drafts"
+OA_VALIDATE = "oa_validate"
 
 # group -> (env var, default limit, label used in the 429 message)
 _GROUPS: Dict[str, Tuple[str, int, str]] = {
     ANALYSIS: ("LLM_DAILY_LIMIT_ANALYSIS", 20, "AI analysis"),
     DRAFTS: ("LLM_DAILY_LIMIT_DRAFTS", 30, "AI drafting"),
+    OA_VALIDATE: ("OA_VALIDATE_DAILY_LIMIT", 30, "problem validation"),
 }
 
 
@@ -72,7 +77,7 @@ def _first_row(data) -> dict:
 
 
 def charge_llm_call(user_id: str, group: str) -> None:
-    """Count one LLM call for this user. Raises 429 when the daily limit is
+    """Count one call for this subject (a user id; for oa_validate, the company id). Raises 429 when the daily limit is
     reached and 503 when usage cannot be recorded (fails closed: an unmetered
     model call is exactly what this guards against)."""
     if group not in _GROUPS:
@@ -94,7 +99,7 @@ def charge_llm_call(user_id: str, group: str) -> None:
         raise HTTPException(
             status_code=503,
             detail=(
-                "AI features are temporarily unavailable: usage limits could not be checked. "
+                "This feature is temporarily unavailable: usage limits could not be checked. "
                 "If this persists, run backend/db/llm_usage_migration.sql."
             ),
         )

@@ -137,7 +137,8 @@ public class Main {
     Map<?, ?> payload = (Map<?, ?>) OAJ.parse(in);
     String nonce = (String) payload.get("nonce");
     List<?> cases = (List<?>) payload.get("cases");
-    long perCaseMs = ((Number) payload.get("per_case")).longValue() * 1000L;
+    Object pcm = payload.get("per_case_ms");
+    long perCaseMs = pcm != null ? ((Number) pcm).longValue() : ((Number) payload.get("per_case")).longValue() * 1000L;
     OAJ.Cap cap = new OAJ.Cap();
     PrintStream sink = new PrintStream(cap, true, "UTF-8");
     System.setOut(sink); System.setErr(sink);
@@ -446,6 +447,7 @@ int main() {
   string nonce = payload.get("nonce").s;
   const J& cases = payload.get("cases");
   double per_case = (double)payload.get("per_case").i;
+  for (auto& kv : payload.o) if (kv.first == "per_case_ms") per_case = (double)kv.second.i / 1000.0;
   string out = "{\"results\":[", captured;
   for (size_t k = 0; k < cases.a.size(); k++) {
     string res; run_case(cases.a[k], per_case, res, captured);
