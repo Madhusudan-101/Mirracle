@@ -52,6 +52,31 @@ MAX_CAPTURED_STDOUT = 4_000
 MEMORY_LIMIT_BYTES = 512 * 1024 * 1024
 
 
+# Floors for runtimes that cannot start under a small address-space / heap limit.
+# A problem's memory_mb below these is applied as the floor for that language.
+_MEMORY_FLOOR_MB = {"java": 256, "javascript": 256}
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Per-problem limits (oa_problems.time_limit_ms / memory_mb). Missing values
+    fall back to the module defaults AT CALL TIME (tests patch them)."""
+    per_case_ms: Optional[int] = None
+    memory_mb: Optional[int] = None
+
+    def case_ms(self) -> int:
+        return int(self.per_case_ms) if self.per_case_ms else PER_CASE_SECONDS * 1000
+
+    def memory_bytes(self, language: str) -> int:
+        if not self.memory_mb:
+            return MEMORY_LIMIT_BYTES
+        return max(int(self.memory_mb), _MEMORY_FLOOR_MB.get(language, 0)) * 1024 * 1024
+
+
+def limits_for(problem: Dict[str, Any]) -> "Limits":
+    return Limits(per_case_ms=problem.get("time_limit_ms"), memory_mb=problem.get("memory_mb"))
+
+
 class JudgeUnavailable(Exception):
     """No judge configured, or it couldn't be reached."""
 
@@ -142,6 +167,7 @@ import sys, json, copy, signal, io, traceback
 _payload = json.loads(sys.stdin.read())
 sys.stdin = io.StringIO("")
 _nonce, _cases, _per_case = _payload["nonce"], _payload["cases"], _payload["per_case"]
+_per_case_s = _payload.get("per_case_ms", _per_case * 1000) / 1000.0
 _real_out = sys.stdout
 _cap = io.StringIO()
 sys.stdout = _cap
@@ -181,17 +207,17 @@ def _main():
     for args in _cases:
         try:
             if hasattr(signal, "SIGALRM"):
-                signal.alarm(_per_case)
+                signal.setitimer(signal.ITIMER_REAL, _per_case_s)
             value = fn(*copy.deepcopy(args))
             if hasattr(signal, "SIGALRM"):
-                signal.alarm(0)
+                signal.setitimer(signal.ITIMER_REAL, 0)
             json.dumps(value)
             out.append({"ok": True, "value": value})
         except _Timeout:
             out.append({"ok": False, "timeout": True, "error": "Time limit exceeded"})
         except BaseException as e:
             if hasattr(signal, "SIGALRM"):
-                signal.alarm(0)
+                signal.setitimer(signal.ITIMER_REAL, 0)
             tb = traceback.extract_tb(e.__traceback__)
             line = next((f.lineno for f in reversed(tb) if f.filename == "solution.py"), None)
             msg = "%%s: %%s" %% (type(e).__name__, e)
@@ -205,7 +231,7 @@ _JS_DRIVER = r'''
 const fs = require("fs");
 const vm = require("vm");
 const payload = JSON.parse(fs.readFileSync(0, "utf8"));
-const nonce = payload.nonce, cases = payload.cases, perCase = payload.per_case * 1000;
+const nonce = payload.nonce, cases = payload.cases, perCase = payload.per_case_ms || payload.per_case * 1000;
 const SOURCE = JSON.parse(%(source)s);
 const FN = JSON.parse(%(fn)s);
 const realWrite = process.stdout.write.bind(process.stdout);
@@ -315,7 +341,8 @@ def outputs_match(actual: Any, expected: Any, compare: str = "exact") -> bool:
 _PISTON_LANG = {"python": "python", "javascript": "javascript", "java": "java", "cpp": "c++"}
 
 
-def _run_piston(language: str, prog: Program, stdin: str) -> Dict[str, Any]:
+def _run_piston(language: str, prog: Program, stdin: str, limits: Optional[Limits] = None) -> Dict[str, Any]:
+    limits = limits or Limits()
     url = os.getenv("OA_PISTON_URL", "").rstrip("/")
     headers = {"Content-Type": "application/json"}
     if os.getenv("OA_PISTON_TOKEN"):
@@ -328,7 +355,7 @@ def _run_piston(language: str, prog: Program, stdin: str) -> Dict[str, Any]:
         "stdin": stdin,
         "compile_timeout": COMPILE_TIMEOUT_SECONDS * 1000,
         "run_timeout": RUN_TIMEOUT_SECONDS * 1000,
-        "run_memory_limit": MEMORY_LIMIT_BYTES,
+        "run_memory_limit": limits.memory_bytes(language),
     }
     try:
         res = httpx.post(f"{url}/api/v2/execute", json=body, headers=headers,
@@ -353,15 +380,17 @@ def _run_piston(language: str, prog: Program, stdin: str) -> Dict[str, Any]:
     }
 
 
-def _run_local(language: str, prog: Program, stdin: str) -> Dict[str, Any]:
+def _run_local(language: str, prog: Program, stdin: str, limits: Optional[Limits] = None) -> Dict[str, Any]:
     if os.getenv("OA_ALLOW_LOCAL_JUDGE") != "1":
         raise JudgeUnavailable("Local judge is disabled.")
     import resource  # POSIX only; local judge is a dev tool
+    limits = limits or Limits()
+    memory = limits.memory_bytes(language)
 
     def limits(address_space: bool = True) -> Any:
         def apply() -> None:
             if address_space:
-                resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT_BYTES * 2, MEMORY_LIMIT_BYTES * 2))
+                resource.setrlimit(resource.RLIMIT_AS, (memory * 2, memory * 2))
             resource.setrlimit(resource.RLIMIT_CPU, (RUN_TIMEOUT_SECONDS * 2, RUN_TIMEOUT_SECONDS * 2 + 1))
             resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
         return apply
@@ -378,7 +407,7 @@ def _run_local(language: str, prog: Program, stdin: str) -> Dict[str, Any]:
         else:
             if language == "java":
                 build = ["javac", "-nowarn", "-d", tmp, path]
-                cmd, address_space = ["java", "-Xss16m", "-Xmx512m", "-cp", tmp, "Main"], False
+                cmd, address_space = ["java", "-Xss16m", f"-Xmx{memory >> 20}m", "-cp", tmp, "Main"], False
             else:
                 exe = os.path.join(tmp, "solution")
                 build = ["g++", "-std=c++17", "-O2", "-o", exe, path]
@@ -405,8 +434,10 @@ def _run_local(language: str, prog: Program, stdin: str) -> Dict[str, Any]:
 # ── Public entry point ──────────────────────────────────────────────
 
 def judge(language: str, source: str, function_name: str, cases: List[Dict[str, Any]],
-          compare: str = "exact", signature: Optional[Dict[str, Any]] = None) -> JudgeRun:
+          compare: str = "exact", signature: Optional[Dict[str, Any]] = None,
+          limits: Optional[Limits] = None) -> JudgeRun:
     """Run `source` against `cases` (each {"args": [...], "expected": <json>?}).
+    `limits` are the problem's own (see limits_for); None = the module defaults.
 
     Raises JudgeUnavailable / JudgeBusy; never raises for bad candidate code —
     that comes back as compile_error / per-case error outcomes.
@@ -419,7 +450,10 @@ def judge(language: str, source: str, function_name: str, cases: List[Dict[str, 
         return JudgeRun(compile_error=f"Source is too large (limit {MAX_SOURCE_CHARS} characters).")
 
     nonce = "@@OA" + secrets.token_hex(12) + "@@"
-    stdin = json.dumps({"nonce": nonce, "cases": [c["args"] for c in cases], "per_case": PER_CASE_SECONDS})
+    limits = limits or Limits()
+    case_ms = limits.case_ms()
+    stdin = json.dumps({"nonce": nonce, "cases": [c["args"] for c in cases],
+                        "per_case": max(1, math.ceil(case_ms / 1000)), "per_case_ms": case_ms})
     if language in TYPED_LANGUAGES and signature is None:
         try:   # callers should pass the signature the candidate was shown; this is the fallback
             signature = oa_signature.infer_signature(
@@ -432,7 +466,8 @@ def judge(language: str, source: str, function_name: str, cases: List[Dict[str, 
     if not slots.acquire(timeout=float(os.getenv("OA_JUDGE_QUEUE_WAIT") or 20)):
         raise JudgeBusy()
     try:
-        raw = _run_piston(language, program, stdin) if backend() == "piston" else _run_local(language, program, stdin)
+        raw = (_run_piston(language, program, stdin, limits) if backend() == "piston"
+               else _run_local(language, program, stdin, limits))
     finally:
         slots.release()
 
