@@ -18,6 +18,20 @@ const RECOMMENDATION_STYLES: Record<string, string> = {
   reject: "border-destructive/40 bg-destructive/10 text-destructive",
 };
 
+// Lower-case inside the coverage sentence; product names keep their casing.
+const DIMENSION_NOUNS: Record<string, string> = {
+  resume: "resume",
+  github: "GitHub",
+  leetcode: "LeetCode",
+  interview: "interview",
+  assessment: "assessment",
+};
+
+function joinWithOr(items: string[]): string {
+  if (items.length <= 1) return items.join("");
+  return `${items.slice(0, -1).join(", ")} or ${items[items.length - 1]}`;
+}
+
 interface Props {
   analysis: ApplicationAnalysis;
 }
@@ -32,6 +46,10 @@ export function ApplicantAnalysisPanel({ analysis }: Props) {
     interview: w.interview_weight,
     assessment: w.assessment_weight,
   };
+  // Only dimensions the job actually weights are worth naming in the coverage note.
+  const missingWeighted = analysis.unavailableDimensions.filter((d) => (weightFor[d] ?? 0) > 0);
+  const coverage = analysis.weightCoveragePct;
+  const showCoverage = coverage !== null && coverage < 100;
 
   return (
     <div className="space-y-5">
@@ -50,6 +68,14 @@ export function ApplicantAnalysisPanel({ analysis }: Props) {
           </div>
         </div>
       </div>
+      {showCoverage && (
+        <p className="-mt-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning-foreground">
+          Scored on {Math.round(coverage)}% of your weighting
+          {missingWeighted.length > 0 &&
+            `: no ${joinWithOr(missingWeighted.map((d) => DIMENSION_NOUNS[d] ?? d))} data`}
+          .
+        </p>
+      )}
 
       {/* Application materials — what the student submitted at apply time */}
       {(analysis.coverLetter || analysis.screeningAnswers.length > 0) && (

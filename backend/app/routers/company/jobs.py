@@ -45,6 +45,7 @@ from ...crud import (
     upsert_job_weights,
 )
 from ...services.candidate.job_scoring_agent import draft_job_description
+from ...services.llm_quota import DRAFTS, charge_llm_call
 from ...deps import db_client
 
 log = logging.getLogger(__name__)
@@ -132,6 +133,7 @@ async def draft_description_route(
     current_user: dict = Depends(require_company_role),
 ) -> DraftJDOut:
     _get_owned_company(current_user)
+    charge_llm_call(current_user["id"], DRAFTS)
     try:
         text = await draft_job_description(
             brief=payload.brief,

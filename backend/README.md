@@ -48,6 +48,16 @@ Migrations
   too for the direct-RLS assertions). `python verify_job_scoring.py --reset`
   removes only that script's own `verifyjs+*` seed rows.
 
+- **Job-scoring coverage:** apply `db/job_scoring_coverage_migration.sql` after
+  `db/jobs_and_applications_migration.sql`. It adds `application_analyses.weight_coverage_pct` /
+  `unavailable_dimensions` and the `scoring_failed` application status. Idempotent.
+
+- **AI usage limits:** apply `db/llm_usage_migration.sql` (after `db/migrations.sql`). Every route that
+  calls Gemini counts one call per request in `public.llm_usage_daily` through
+  `public.consume_llm_quota(...)` (atomic, shared by every API server) and answers 429 once the
+  user's daily limit is reached; limits come from `LLM_DAILY_LIMIT_*` (see `.env.example`). Until
+  this migration is applied those routes answer 503. Idempotent.
+
 Admin Portal
 ------------
 

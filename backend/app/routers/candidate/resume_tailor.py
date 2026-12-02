@@ -39,6 +39,7 @@ from ...crud import (
 from ...services.candidate import resume_tailor_agent
 from ...services.candidate.resume_history_service import load_previous_analysis
 from ...services.candidate.resume_tailor_agent import tailor_resume
+from ...services.llm_quota import DRAFTS, charge_llm_call
 from ...services.candidate.resume_pdf import (
     PdfRenderUnavailable,
     render_resume_pdf,
@@ -127,6 +128,8 @@ async def tailor_resume_route(
     analysis_json = analysis.get("analysis_json") or {}
     original_text = prev.resume_text
 
+    # A plain revisit returned the cached run above for free; only this path calls the model.
+    charge_llm_call(current_user["id"], DRAFTS)
     try:
         rewritten_text = await tailor_resume(
             resume_text=original_text,

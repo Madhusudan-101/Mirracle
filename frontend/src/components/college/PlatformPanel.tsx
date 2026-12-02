@@ -26,6 +26,7 @@ const APPLICATION_LABEL: Record<PlatformApplicationStatus, string> = {
   applied: "Applied",
   scoring: "Applied",
   scored: "Applied",
+  scoring_failed: "Applied",
   shortlisted: "Shortlisted",
   in_interview: "In interview",
   hired: "Selected",

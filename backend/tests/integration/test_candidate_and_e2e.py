@@ -12,32 +12,35 @@ def iso(days=0, hours=0):
     return (datetime.now(timezone.utc) + timedelta(days=days, hours=hours)).isoformat()
 
 
-class Score:
+def Score(resume=80, github=60, leetcode=50, interview=None, assessment=None, probability=72):
     """Stands in for the Gemini scoring call (the only non-DB external dependency of the apply flow)."""
-
-    def __init__(self, resume=80, github=60, leetcode=50, interview=None, assessment=None, probability=72):
-        d = lambda v: SimpleNamespace(score=v)
-        self.dimensions = SimpleNamespace(resume=d(resume), github=d(github), leetcode=d(leetcode), interview=d(interview),
-                                          assessment=d(assessment))
-        self.placement_probability = probability
-
-    def model_dump(self, mode="json"):
-        return {"placement_probability": self.placement_probability, "summary": "ok"}
+    from app.services.candidate.job_scoring_agent import JobScoringResult
+    d = lambda v: {"score": v, "rationale": "r", "evidence": []}
+    return JobScoringResult.model_validate({
+        "dimensions": {"resume": d(resume), "github": d(github), "leetcode": d(leetcode),
+                       "interview": d(interview), "assessment": d(assessment)},
+        "skills_match": {"matched": [], "missing": [], "coverage_pct": 0},
+        "placement_probability": probability,
+        "recruiter_verdict": {"label": "Fit", "summary": "ok", "recommendation": "consider"},
+    })
 
 
 @pytest.fixture
 def scoring(monkeypatch):
     import app.services.candidate.application_scoring_service as svc
     import app.routers.candidate.jobs as cand_jobs
-    state = SimpleNamespace(result=Score(), calls=0, fail=False, has_resume=True)
+    state = SimpleNamespace(result=Score(), calls=0, fail=False, has_resume=True, last_kw=None)
 
     async def fake_score(**kw):
         state.calls += 1
+        state.last_kw = kw
         if state.fail:
             raise ValueError("model exploded")
         return state.result
 
-    prev = SimpleNamespace(resume_text="Python dev", portfolio={}, result={})
+    # GitHub + LeetCode data on file, no practice interview, no assessment.
+    prev = SimpleNamespace(resume_text="Python dev", portfolio={"github": {"login": "c"}, "leetcode": {"total_solved": 120},
+                                                               "codeforces": None}, result={})
     monkeypatch.setattr(svc, "score_application", fake_score)
     monkeypatch.setattr(svc, "load_previous_analysis", lambda sid: prev if state.has_resume else None)
     monkeypatch.setattr(cand_jobs, "student_has_scoring_inputs", lambda sid: state.has_resume)
@@ -131,11 +134,33 @@ def test_apply_scores_in_background_and_tracker_reflects_it(env, world, scoring)
     # (80*40 + 60*20 + 50*20) / 80 = 67.5
     assert an["weighted_composite"] == 67.5 and an["placement_probability"] == 72
     assert an["weights_snapshot"] == WEIGHTS
+    assert an["weight_coverage_pct"] == 80.0 and an["unavailable_dimensions"] == ["interview", "assessment"]
     tr = env.client.get("/candidate/jobs/applications", headers=world.cand).json()
     assert tr[0]["status"] == "scored" and tr[0]["placement_probability"] == 72 and tr[0]["job_title"] == "Backend Engineer"
     assert board(env, world).json()[0]["already_applied"] is True
     mine = env.client.get(f"/candidate/jobs/applications/{app_row['id']}", headers=world.cand)
     assert mine.status_code == 200 and mine.json()["weighted_composite"] == 67.5
+    assert mine.json()["weight_coverage_pct"] == 80.0
+    assert mine.json()["unavailable_dimensions"] == ["interview", "assessment"]
+
+
+def test_practice_interview_report_feeds_the_interview_dimension(env, world, scoring):
+    """The interview signal reads ai_voice_interview_reports (practice tracks only). A company-run
+    interview ('custom') for the same student is not used."""
+    env.db.add("ai_voice_interview_reports", student_id="cand-1", domain="custom", partial=False, overall_score=99)
+    env.db.add("ai_voice_interview_reports", student_id="cand-1", domain="dsa", partial=False, overall_score=70)
+    env.db.add("ai_voice_interview_sessions", student_id="cand-1", domain="dsa", status="completed")
+    scoring.result = Score(interview=70, assessment=40)            # the model also invents an assessment score
+    assert env.client.post(f"/candidate/jobs/{world.job['id']}/apply", headers=world.cand).status_code == 201
+
+    assert scoring.last_kw["available"]["interview"] is True
+    assert scoring.last_kw["mock_interview_signal"]["score"] == 70           # not the company interview's 99
+    assert scoring.last_kw["mock_interview_signal"]["source"] == "practice"
+    an = env.db.one("application_analyses", student_id="cand-1")
+    assert an["unavailable_dimensions"] == ["assessment"] and an["weight_coverage_pct"] == 90.0
+    assert an["analysis_json"]["dimensions"]["assessment"]["score"] is None   # forced, whatever the model said
+    # (80*40 + 60*20 + 50*20 + 70*10) / 90
+    assert an["weighted_composite"] == round((80 * 40 + 60 * 20 + 50 * 20 + 70 * 10) / 90, 2)
 
 
 def test_double_apply_is_a_conflict_and_leaves_one_application(env, world, scoring):
@@ -145,11 +170,12 @@ def test_double_apply_is_a_conflict_and_leaves_one_application(env, world, scori
     assert len(env.db.rows("applications")) == 1 and scoring.calls == 1
 
 
-def test_scoring_failure_resets_status_and_writes_nothing(env, world, scoring):
+def test_scoring_failure_marks_scoring_failed_and_writes_nothing(env, world, scoring):
     scoring.fail = True
     assert env.client.post(f"/candidate/jobs/{world.job['id']}/apply", headers=world.cand).status_code == 201
     a = env.db.one("applications", student_id="cand-1")
-    assert a["status"] == "applied"
+    assert a["status"] == "scoring_failed"                  # visible, never left at 'scoring'
+
     assert env.db.rows("application_analyses") == []
     assert env.client.get(f"/candidate/jobs/applications/{a['id']}", headers=world.cand).status_code == 409
 

@@ -133,6 +133,11 @@ function normalizeAnalysis(raw: Raw): ApplicationAnalysis {
     placementProbability: Number(raw.placement_probability),
     weightedComposite: Number(raw.weighted_composite),
     weightsSnapshot: raw.weights_snapshot as ApplicationAnalysis["weightsSnapshot"],
+    weightCoveragePct:
+      raw.weight_coverage_pct === null || raw.weight_coverage_pct === undefined
+        ? null
+        : Number(raw.weight_coverage_pct),
+    unavailableDimensions: (raw.unavailable_dimensions as string[] | null) ?? [],
     generatedAt: raw.generated_at as string,
     coverLetter: (raw.cover_letter as string | null) ?? null,
     screeningAnswers: ((raw.screening_answers as Raw[]) ?? []).map((a) => ({

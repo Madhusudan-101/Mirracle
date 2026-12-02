@@ -1004,6 +1004,11 @@ class ApplicationAnalysisOut(BaseModel):
     placement_probability: float
     weighted_composite: float
     weights_snapshot: Dict[str, Any]
+    # Share of the job's weighting that had data when this was scored (0-100),
+    # and the dimensions excluded for lack of data. None / [] on analyses
+    # stored before db/job_scoring_coverage_migration.sql.
+    weight_coverage_pct: Optional[float] = None
+    unavailable_dimensions: List[str] = Field(default_factory=list)
     generated_at: str
     # What the student submitted at apply time — read back on the company's
     # applicant detail panel (and echoed to the student on their own view).

@@ -50,6 +50,7 @@ from ...services.ai_interview.rubric import (
     with_percentages,
 )
 from ...services.ai_interview import rubric_draft
+from ...services.llm_quota import DRAFTS, charge_llm_call
 from ...services.ai_interview.invites import effective_status, parse_ts as _parse
 from ...services.notifications import ai_interview_emails
 from ..candidate.ai_interview import _summarize_integrity
@@ -279,6 +280,7 @@ async def draft_rubric_route(body: DraftIn, current_user: dict = Depends(require
         if not job or job.get("company_id") != company["id"]:
             raise HTTPException(status_code=400, detail="That job does not belong to your company.")
         description = description.strip() or (job.get("description") or "")
+    charge_llm_call(current_user["id"], DRAFTS)
     try:
         rubric = await rubric_draft.draft_rubric(body.role_title.strip(), body.level, description)
     except RuntimeError:
@@ -755,8 +757,8 @@ def set_decision(
         if app and app.get("company_id") == company["id"]:
             target = "shortlisted" if body.decision == "advance" else "rejected"
             movable = (
-                ("applied", "scoring", "scored") if body.decision == "advance"
-                else ("applied", "scoring", "scored", "shortlisted", "in_interview")
+                ("applied", "scoring", "scored", "scoring_failed") if body.decision == "advance"
+                else ("applied", "scoring", "scored", "scoring_failed", "shortlisted", "in_interview")
             )
             if app.get("status") in movable:
                 update_application_status_for_company(app["id"], company["id"], target)

@@ -70,6 +70,7 @@ from ...services.candidate.cover_letter_agent import draft_cover_letter
 from ...services.candidate.prep_plan_agent import generate_prep_plan
 from ...services.candidate.resume_history_service import load_previous_analysis
 from ...services.candidate.screener_answer_agent import draft_screener_answers
+from ...services.llm_quota import DRAFTS, charge_llm_call
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/candidate/jobs", tags=["candidate-jobs"])
@@ -240,6 +241,11 @@ def my_application_analysis_route(
         placement_probability=float(analysis["placement_probability"]),
         weighted_composite=float(analysis["weighted_composite"]),
         weights_snapshot=analysis["weights_snapshot"],
+        weight_coverage_pct=(
+            float(analysis["weight_coverage_pct"])
+            if analysis.get("weight_coverage_pct") is not None else None
+        ),
+        unavailable_dimensions=analysis.get("unavailable_dimensions") or [],
         generated_at=str(analysis["generated_at"]),
         cover_letter=application.get("cover_letter"),
         screening_answers=[CompanyScreeningAnswerOut(**a) for a in screening_answers],
@@ -408,6 +414,8 @@ async def my_prep_plan_route(
     drive = get_drive_for_job_college(application["job_id"], current_user.get("college_id"))
     rounds = list_rounds_for_drive(drive["id"]) if drive else []
 
+    # Only a cache miss or ?refresh=true reaches the model, so only that counts.
+    charge_llm_call(current_user["id"], DRAFTS)
     try:
         result = await generate_prep_plan(
             job=job,
@@ -532,6 +540,8 @@ async def application_drafts_route(
     required_skills = get_job_skill_names(job_id)
     resume_text = prev.resume_text or ""
 
+    # One request = one counted call (it runs the cover-letter and screener agents together).
+    charge_llm_call(current_user["id"], DRAFTS)
     try:
         cover_letter, drafted = await asyncio.gather(
             draft_cover_letter(resume_text=resume_text, job=job, required_skills=required_skills),

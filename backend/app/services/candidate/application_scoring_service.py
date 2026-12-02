@@ -8,14 +8,19 @@ Orchestrates one job-scoped scoring run for a single application:
     student's latest resume_analyses row (resume text + cached portfolio
     metrics + prior audit)
                             ↓
+    job_scoring_agent.available_dimensions(...) — which dimensions have data,
+                            ↓                   decided here from the inputs
     job_scoring_agent.score_application(...)  — weighted per THIS job
                             ↓
+    job_scoring_agent.finalize_scoring(...)   — unavailable dimensions forced
+                            ↓                   to null, composite + weight
+                                                coverage recomputed in code
     application_analyses row, keyed by application_id (unique), with the
     exact weights snapshot used; applications.status → scored
 
 Runs in a FastAPI BackgroundTask so the Apply request returns immediately
-with status='scoring'. Every failure path resets status to 'applied' and
-never leaves a half-written analysis.
+with status='scoring'. Every failure path sets status to 'scoring_failed'
+(never left at 'scoring') and never leaves a half-written analysis.
 """
 
 from __future__ import annotations
@@ -27,7 +32,7 @@ from postgrest.exceptions import APIError
 
 from ...deps import db_client
 from . import job_scoring_agent
-from .job_scoring_agent import compute_weighted_composite, score_application
+from .job_scoring_agent import available_dimensions, finalize_scoring, score_application
 from .interview_signal_service import get_mock_interview_signal
 from .resume_history_service import load_previous_analysis
 from ...crud import (
@@ -40,6 +45,8 @@ from ...crud import (
 )
 
 logger = logging.getLogger(__name__)
+
+SCORING_FAILED = "scoring_failed"
 
 
 class NoResumeAnalysisError(Exception):
@@ -96,7 +103,7 @@ async def run_scoring_for_application(application_id: str) -> None:
                 "Scoring aborted for application %s — job or job_weights missing.",
                 application_id,
             )
-            set_application_status(application_id, "applied")
+            set_application_status(application_id, SCORING_FAILED)
             return
 
         prev = load_previous_analysis(app_row["student_id"])
@@ -105,16 +112,21 @@ async def run_scoring_for_application(application_id: str) -> None:
                 "Scoring aborted for application %s — student %s has no resume analysis.",
                 application_id, app_row["student_id"],
             )
-            set_application_status(application_id, "applied")
+            set_application_status(application_id, SCORING_FAILED)
             return
 
         set_application_status(application_id, "scoring")
 
         required_skills = get_job_skill_names(app_row["job_id"])
-        # General mock-interview signal (None when the student has no
-        # completed AI Interview Studio sessions — dimensions.interview then
-        # stays null, unchanged from before).
+        # Practice-interview signal (None when the student has no completed,
+        # scored practice interview — dimensions.interview is then unavailable).
         mock_interview_signal = get_mock_interview_signal(app_row["student_id"])
+        # Decided here, from the data, BEFORE the model is called.
+        available = available_dimensions(
+            resume_text=prev.resume_text,
+            portfolio_metrics=prev.portfolio,
+            mock_interview_signal=mock_interview_signal,
+        )
         result = await score_application(
             resume_text=prev.resume_text,
             portfolio_metrics=prev.portfolio,
@@ -122,9 +134,11 @@ async def run_scoring_for_application(application_id: str) -> None:
             job=job,
             required_skills=required_skills,
             weights=weights,
+            available=available,
             mock_interview_signal=mock_interview_signal,
         )
-        composite = compute_weighted_composite(result.dimensions, weights)
+        outcome = finalize_scoring(result, weights, available)
+        composite = outcome.weighted_composite
 
         weights_snapshot = {
             "resume_weight": weights["resume_weight"],
@@ -140,21 +154,23 @@ async def run_scoring_for_application(application_id: str) -> None:
             "job_id": app_row["job_id"],
             "company_id": app_row["company_id"],
             "model_version_id": _get_job_scoring_model_version_id(),
-            "analysis_json": result.model_dump(mode="json"),
-            "placement_probability": result.placement_probability,
+            "analysis_json": outcome.result.model_dump(mode="json"),
+            "placement_probability": outcome.result.placement_probability,
             "weighted_composite": composite,
             "weights_snapshot": weights_snapshot,
+            "weight_coverage_pct": outcome.weight_coverage_pct,
+            "unavailable_dimensions": outcome.unavailable_dimensions,
         })
 
         set_application_status(application_id, "scored")
         logger.info(
-            "Scored application %s (job %s, student %s): composite=%.2f p=%d",
+            "Scored application %s (job %s, student %s): composite=%.2f coverage=%.0f%% p=%d",
             application_id, app_row["job_id"], app_row["student_id"],
-            composite, result.placement_probability,
+            composite, outcome.weight_coverage_pct, outcome.result.placement_probability,
         )
     except Exception:  # noqa: BLE001 — background task must never bubble
-        logger.exception("Scoring failed for application %s — resetting to 'applied'.", application_id)
+        logger.exception("Scoring failed for application %s — marking '%s'.", application_id, SCORING_FAILED)
         try:
-            set_application_status(application_id, "applied")
+            set_application_status(application_id, SCORING_FAILED)
         except Exception:  # noqa: BLE001
             logger.exception("Could not reset status for application %s.", application_id)

@@ -1541,11 +1541,13 @@ function JobsTab() {
                     className={
                       app.status === "scoring"
                         ? "border-primary/30 bg-primary/10 text-primary"
-                        : app.status === "hired"
-                          ? "border-success/40 bg-success/10 text-success"
-                          : app.status === "rejected"
-                            ? "border-destructive/30 bg-destructive/5 text-destructive"
-                            : "border-border text-muted-foreground"
+                        : app.status === "scoring_failed"
+                          ? "border-warning/40 bg-warning/10 text-warning-foreground"
+                          : app.status === "hired"
+                            ? "border-success/40 bg-success/10 text-success"
+                            : app.status === "rejected"
+                              ? "border-destructive/30 bg-destructive/5 text-destructive"
+                              : "border-border text-muted-foreground"
                     }
                   >
                     {app.status === "scoring" && (

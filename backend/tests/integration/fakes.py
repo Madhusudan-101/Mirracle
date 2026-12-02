@@ -268,7 +268,24 @@ class FakeDB:
         self.tables: Dict[str, List[dict]] = {}
         self.log: List[tuple] = []
         self.fail_tables: Dict[str, set] = {}
-        self.rpc_handlers: Dict[str, Callable] = {}
+        self.rpc_handlers: Dict[str, Callable] = {"consume_llm_quota": self._consume_llm_quota}
+
+    def _consume_llm_quota(self, p: dict) -> List[dict]:
+        """In-memory twin of public.consume_llm_quota (db/llm_usage_migration.sql):
+        increment only while call_count < limit, keyed by user + group + UTC day."""
+        key = dict(user_id=p["p_user_id"], route_group=p["p_route_group"], usage_date=p["p_usage_date"])
+        rows = self.rows("llm_usage_daily", **key)
+        row = rows[0] if rows else None
+        limit = p["p_limit"]
+        if limit is None or limit <= 0:
+            return [{"allowed": False, "used": row["call_count"] if row else 0}]
+        if row is None:
+            self.tables.setdefault("llm_usage_daily", []).append({**key, "call_count": 1})
+            return [{"allowed": True, "used": 1}]
+        if row["call_count"] < limit:
+            row["call_count"] += 1
+            return [{"allowed": True, "used": row["call_count"]}]
+        return [{"allowed": False, "used": row["call_count"]}]
 
     def table(self, name): return Query(self, name)
 

@@ -111,7 +111,14 @@ export interface CsvUploadResult {
 // ── Platform drives and outcomes — GET /api/dashboard/platform (read-only) ──
 
 export type PlatformApplicationStatus =
-  "applied" | "scoring" | "scored" | "shortlisted" | "in_interview" | "hired" | "rejected";
+  | "applied"
+  | "scoring"
+  | "scored"
+  | "scoring_failed"
+  | "shortlisted"
+  | "in_interview"
+  | "hired"
+  | "rejected";
 
 export type PlatformRoundStatus = "pending" | "shortlisted" | "rejected";
 

@@ -17,16 +17,20 @@ import logging
 from typing import Union
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from ...deps import get_current_user
 from ...services.candidate.github_service import GitHubProfileData, fetch_github_profile
 from ...services.candidate.leetcode_service import LeetCodeProfileData, fetch_leetcode_profile
 from ...services.candidate.codeforces_service import CodeforcesProfileData, fetch_codeforces_profile
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/sync", tags=["sync"])
+# Login required on every route. These call GitHub / LeetCode / Codeforces
+# (not an LLM) using the server's own credentials and rate limits, so they are
+# not open to anonymous callers. No daily LLM quota: they never call Gemini.
+router = APIRouter(prefix="/api/sync", tags=["sync"], dependencies=[Depends(get_current_user)])
 
 # ── Generic envelope ──────────────────────────────────────────────────
 

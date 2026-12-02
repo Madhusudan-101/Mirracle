@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form
 from pydantic import BaseModel, Field
 
 from ...deps import get_current_user
+from ...services.llm_quota import ANALYSIS, charge_llm_call
 from ...services.candidate.github_service import fetch_github_raw_for_analysis
 from ...services.candidate.leetcode_service import fetch_leetcode_raw_for_analysis
 from ...services.candidate.codeforces_service import fetch_codeforces_raw_for_analysis
@@ -132,13 +133,16 @@ async def _fetch_platforms_tolerant(
     response_model=AnalyzeResponse,
     summary="Run AI employability & authenticity analysis",
     responses={
+        401: {"description": "Missing or invalid token"},
         404: {"description": "User not found on either platform"},
+        429: {"description": "Daily AI analysis limit reached"},
         503: {"description": "Gemini API unavailable"},
     },
 )
 async def analyze_user(
     username: str,
     body: Optional[AnalyzeRequest] = None,
+    current_user: dict = Depends(get_current_user),
 ) -> AnalyzeResponse:
     """
     Fetch raw data from GitHub + LeetCode, format it, and run it
@@ -223,6 +227,7 @@ async def analyze_user(
 
     # ── 3. Run Gemini analysis ──
 
+    charge_llm_call(current_user["id"], ANALYSIS)
     try:
         analysis: AnalysisResult = await run_analysis(formatted)
     except RuntimeError as exc:
@@ -355,6 +360,7 @@ async def analyze_resume_endpoint(
     formatted = format_for_analysis(github_raw, leetcode_raw, codeforces_raw)
     has_any_profile_data = bool(github_raw or leetcode_raw or codeforces_raw)
 
+    charge_llm_call(current_user["id"], ANALYSIS)
     started_at = time.monotonic()
     try:
         if has_any_profile_data:
@@ -436,6 +442,7 @@ async def analyze_linkedin_endpoint(
 
     resume_context = load_previous_analysis(current_user["id"])
 
+    charge_llm_call(current_user["id"], ANALYSIS)
     started_at = time.monotonic()
     try:
         result = await analyze_linkedin(pdf_bytes, resume_context)

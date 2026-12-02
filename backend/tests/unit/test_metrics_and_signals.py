@@ -1,5 +1,5 @@
 """Unit tests: profile-metric formatting (GitHub / LeetCode / Codeforces activity maths) and the
-mock-interview confidence signal used by job scoring."""
+practice-interview confidence signal used by job scoring."""
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -139,32 +139,66 @@ def test_codeforces_raw_epoch_seconds_do_not_crash():
     assert m.rating_history[0].contest_name == "R"
 
 
-# ── mock-interview signal ───────────────────────────────────────────
+# ── practice-interview signal (ai_voice_interview_* tables) ─────────
 class _Q:
-    def __init__(self, rows): self.rows = rows
-    def __getattr__(self, _): return lambda *a, **k: self
-    def execute(self): return SimpleNamespace(data=self.rows)
+    """Minimal PostgREST query stand-in that applies eq / in_ filters."""
+    def __init__(self, rows): self.rows, self.filters = rows, []
+    def select(self, *_a, **_k): return self
+    def order(self, *_a, **_k): return self
+    def eq(self, c, v): self.filters.append(lambda r: r.get(c) == v); return self
+    def in_(self, c, vs): vs = list(vs); self.filters.append(lambda r: r.get(c) in vs); return self
+    def execute(self): return SimpleNamespace(data=[r for r in self.rows if all(f(r) for f in self.filters)])
 
 
-def _with(monkeypatch, rows):
-    monkeypatch.setattr(S, "db_client", SimpleNamespace(table=lambda n: _Q(rows)))
+def _with(monkeypatch, reports, sessions=()):
+    tables = {"ai_voice_interview_reports": list(reports), "ai_voice_interview_sessions": list(sessions)}
+    seen = []
+
+    def table(name):
+        seen.append(name)
+        assert name in tables, f"signal read an unexpected table: {name}"
+        return _Q(tables[name])
+    monkeypatch.setattr(S, "db_client", SimpleNamespace(table=table))
+    return seen
 
 
-def _s(score, completed=True, i=0):
-    return {"completed": completed, "overall_score": score, "created_at": f"2026-01-{30 - i:02d}T00:00:00Z"}
+def _s(score, partial=False, i=0, domain="dsa", student="x"):
+    return {"student_id": student, "domain": domain, "partial": partial, "overall_score": score,
+            "created_at": f"2026-01-{30 - i:02d}T00:00:00Z"}
+
+
+def _sess(status, domain="dsa", student="x"):
+    return {"student_id": student, "domain": domain, "status": status}
+
+
+def test_signal_reads_the_ai_voice_interview_tables(monkeypatch):
+    seen = _with(monkeypatch, [_s(70)], [_sess("completed")])
+    assert S.get_mock_interview_signal("x")["score"] == 70
+    assert "ai_voice_interview_reports" in seen and "ai_voice_interview_sessions" in seen
+    assert "ai_interview_sessions" not in seen      # the dead table is no longer read
 
 
 def test_signal_none_without_completed_scored_sessions(monkeypatch):
     _with(monkeypatch, [])
     assert S.get_mock_interview_signal("x") is None
-    _with(monkeypatch, [_s(80, completed=False), _s(None)])
+    _with(monkeypatch, [_s(80, partial=True), _s(None)])
     assert S.get_mock_interview_signal("x") is None
+
+
+def test_company_interviews_and_other_students_are_excluded(monkeypatch):
+    # A company-run interview ('custom') belongs to that hiring team: never a practice signal.
+    _with(monkeypatch, [_s(95, domain="custom"), _s(90, student="someone-else")])
+    assert S.get_mock_interview_signal("x") is None
+    _with(monkeypatch, [_s(95, domain="custom", i=0), _s(60, domain="web_dev", i=1)])
+    out = S.get_mock_interview_signal("x")
+    assert out["score"] == 60 and out["attempts_counted"] == 1 and out["source"] == "practice"
 
 
 def test_single_session_is_low_confidence(monkeypatch):
     _with(monkeypatch, [_s(90)])
     out = S.get_mock_interview_signal("x")
-    assert out == {"score": 90, "confidence": "low", "attempts_counted": 1, "most_recent_at": "2026-01-30T00:00:00Z"}
+    assert out == {"score": 90, "confidence": "low", "attempts_counted": 1,
+                   "most_recent_at": "2026-01-30T00:00:00Z", "source": "practice"}
 
 
 def test_tight_cluster_is_high_and_wide_spread_is_low(monkeypatch):
@@ -180,9 +214,13 @@ def test_recent_sessions_weigh_more(monkeypatch):
 
 
 def test_abandoning_most_sessions_downgrades_confidence(monkeypatch):
-    rows = [_s(80, i=0), _s(81, i=1)] + [_s(None, completed=False, i=k) for k in range(2, 7)]
-    _with(monkeypatch, rows)
+    reports = [_s(80, i=0), _s(81, i=1)]
+    sessions = [_sess("completed")] * 2 + [_sess("abandoned")] * 5 + [_sess("started")] * 3
+    _with(monkeypatch, reports, sessions)
     assert S.get_mock_interview_signal("x")["confidence"] == "medium"     # high -> medium
+    # Abandoned company interviews do not count against practice completion.
+    _with(monkeypatch, reports, [_sess("completed")] * 2 + [_sess("abandoned", domain="custom")] * 5)
+    assert S.get_mock_interview_signal("x")["confidence"] == "high"
 
 
 def test_db_error_returns_none(monkeypatch):

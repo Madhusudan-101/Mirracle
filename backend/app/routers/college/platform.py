@@ -45,7 +45,7 @@ VISIBLE_DRIVE_STATUSES = ["live", "closed"]
 _CHUNK = 100     # ids per in.(...) filter: keeps the URL short
 _PAGE = 1000     # PostgREST's default row cap per request
 
-_IN_PROGRESS = {"applied", "scoring", "scored"}
+_IN_PROGRESS = {"applied", "scoring", "scored", "scoring_failed"}
 
 
 def _chunks(items: Iterable[Any], size: Optional[int] = None) -> Iterable[List[Any]]:

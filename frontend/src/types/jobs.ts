@@ -295,6 +295,7 @@ export const APPLICATION_STATUSES = [
   "applied",
   "scoring",
   "scored",
+  "scoring_failed",
   "shortlisted",
   "in_interview",
   "hired",
@@ -314,6 +315,7 @@ export const APPLICATION_STATUS_LABELS: Record<ApplicationStatus, string> = {
   applied: "Applied",
   scoring: "Scoring…",
   scored: "Scored",
+  scoring_failed: "Scoring failed",
   shortlisted: "Shortlisted",
   in_interview: "In interview",
   hired: "Hired",
@@ -384,6 +386,10 @@ export interface ApplicationAnalysis {
     interview_weight: number;
     assessment_weight: number;
   };
+  /** Share of the job's weighting that had data when scored (0-100); null on older analyses. */
+  weightCoveragePct: number | null;
+  /** Dimensions excluded from the composite for lack of data, e.g. ["interview", "assessment"]. */
+  unavailableDimensions: string[];
   generatedAt: string;
   coverLetter: string | null;
   screeningAnswers: { questionText: string; required: boolean; answer: string | null }[];

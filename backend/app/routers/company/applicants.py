@@ -142,6 +142,11 @@ def get_applicant_analysis_route(
         placement_probability=float(analysis["placement_probability"]),
         weighted_composite=float(analysis["weighted_composite"]),
         weights_snapshot=analysis["weights_snapshot"],
+        weight_coverage_pct=(
+            float(analysis["weight_coverage_pct"])
+            if analysis.get("weight_coverage_pct") is not None else None
+        ),
+        unavailable_dimensions=analysis.get("unavailable_dimensions") or [],
         generated_at=str(analysis["generated_at"]),
         cover_letter=application.get("cover_letter"),
         screening_answers=[CompanyScreeningAnswerOut(**a) for a in screening_answers],

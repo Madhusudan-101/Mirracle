@@ -19,6 +19,14 @@ placement probability. The weighted composite is computed in Python from
 the per-dimension scores × this job's weights (renormalized over the
 dimensions that actually have data) so the number is auditable.
 
+Which dimensions have data is decided IN CODE, from the inputs, before the
+model is called (``available_dimensions``) — never by the model. After the
+model answers, ``finalize_scoring`` forces every unavailable dimension to
+null (whatever the model returned), recomputes the composite over the
+available ones only and reports the weight coverage. The model's output is
+validated against a strict schema; one invalid answer is retried once, a
+second raises ``ScoringValidationError``.
+
 Model : gemini-3.5-flash (with fallbacks), google-genai SDK — same pattern
         as resume_analyzer_agent._generate_analysis.
 """
@@ -28,11 +36,12 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Any, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Any, Dict, List, Literal, Optional
 
 from google import genai
 from google.genai import types as genai_types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 logger = logging.getLogger(__name__)
 
@@ -45,15 +54,16 @@ _MODEL_CANDIDATES: List[str] = [
 # Bump when SYSTEM_INSTRUCTION changes materially (tracked in model_versions).
 # v2: dimensions.interview is now fed by the mock-interview signal when the
 # candidate has completed AI Interview Studio sessions.
-MODEL_VERSION_LABEL = "job-scoring-v2"
+# v3: data availability decided in code and enforced after the model answers;
+# temperature 0; strict output schema.
+MODEL_VERSION_LABEL = "job-scoring-v3"
 
 _DIMENSIONS = ("resume", "github", "leetcode", "interview", "assessment")
 
-# Dimensions with no data source in the platform yet — the model is told to
-# return score=null for these; their weight is excluded from the composite.
-# 'interview' left here: it is only scorable when a mock_interview_signal is
-# passed to score_application(), otherwise it stays null.
-_UNAVAILABLE_DIMENSIONS = ("assessment",)
+_WEIGHT_KEYS = {dim: f"{dim}_weight" for dim in _DIMENSIONS}
+
+# One invalid model answer is retried once; the second failure is final.
+_MAX_VALIDATION_ATTEMPTS = 2
 
 
 def _get_client() -> genai.Client:
@@ -65,9 +75,15 @@ def _get_client() -> genai.Client:
 
 # ── Response schema (Pydantic) ───────────────────────────────────────
 
-class DimensionScore(BaseModel):
+class _Strict(BaseModel):
+    # The model must return exactly the schema — an unknown field is invalid
+    # output (retried once), not silently ignored.
+    model_config = ConfigDict(extra="forbid")
+
+
+class DimensionScore(_Strict):
     score: Optional[int] = Field(
-        default=None,
+        default=None, ge=0, le=100,
         description="0-100 for this dimension, or null if there is no data to assess it.",
     )
     rationale: str = Field(..., description="Why this score / why no data.")
@@ -77,22 +93,22 @@ class DimensionScore(BaseModel):
     )
 
 
-class SkillsMatch(BaseModel):
+class SkillsMatch(_Strict):
     matched: List[str] = Field(default_factory=list)
     missing: List[str] = Field(default_factory=list)
     coverage_pct: int = Field(0, ge=0, le=100)
 
 
-class RecruiterVerdict(BaseModel):
+class RecruiterVerdict(_Strict):
     label: str = Field(..., description="2-4 word verdict, e.g. 'Strong Fit', 'Borderline'.")
     summary: str = Field(..., description="2-3 sentence justification grounded in this JD.")
-    recommendation: str = Field(
+    recommendation: Literal["advance", "consider", "hold", "reject"] = Field(
         ...,
         description="One of: 'advance', 'consider', 'hold', 'reject' — the recruiter's next step.",
     )
 
 
-class JobScoringDimensions(BaseModel):
+class JobScoringDimensions(_Strict):
     resume: DimensionScore
     github: DimensionScore
     leetcode: DimensionScore
@@ -100,7 +116,7 @@ class JobScoringDimensions(BaseModel):
     assessment: DimensionScore
 
 
-class JobScoringResult(BaseModel):
+class JobScoringResult(_Strict):
     dimensions: JobScoringDimensions
     skills_match: SkillsMatch
     placement_probability: int = Field(
@@ -147,7 +163,7 @@ _RESPONSE_SCHEMA: Dict[str, Any] = {
             "properties": {
                 "label": {"type": "string"},
                 "summary": {"type": "string"},
-                "recommendation": {"type": "string"},
+                "recommendation": {"type": "string", "enum": ["advance", "consider", "hold", "reject"]},
             },
             "required": ["label", "summary", "recommendation"],
         },
@@ -163,31 +179,32 @@ SYSTEM_INSTRUCTION = (
     "matter for THIS role). You are also given the candidate's resume text, their verified "
     "portfolio metrics (GitHub / LeetCode / Codeforces), and a prior resume-authenticity "
     "audit.\n\n"
+    "A DATA AVAILABILITY block tells you which dimensions have data. It is decided by the "
+    "platform from the inputs and is final: every dimension marked UNAVAILABLE must have "
+    "score null, and every dimension marked AVAILABLE must have an integer score 0-100. "
+    "(Scores for unavailable dimensions are discarded by the server anyway.)\n\n"
     "Produce a strict JSON object matching the schema:\n"
     "1. dimensions.resume — 0-100 for how well the resume itself (experience, projects, "
-    "clarity, relevance to THIS JD) supports this application. Always scorable.\n"
+    "clarity, relevance to THIS JD) supports this application.\n"
     "2. dimensions.github — 0-100 from the verified GitHub metrics (project depth, activity, "
-    "relevance to the JD's stack). If there is NO GitHub data at all, set score to null and "
-    "say so in rationale — do NOT guess.\n"
-    "3. dimensions.leetcode — 0-100 from verified LeetCode/Codeforces DSA signal. Null if no "
-    "data.\n"
-    "4. dimensions.interview — if a MOCK INTERVIEW SIGNAL block is provided below, base this "
-    "score on it: score should be approximately its aggregated score, and the rationale MUST "
-    "state the attempt count and confidence level (e.g. 'Based on 5 completed mock interviews, "
-    "medium confidence'). This signal reflects the candidate's general interviewing ability and "
-    "applies whether THIS job uses an AI or a live interview round. If NO such block is provided, "
-    "set score to null and rationale to 'Not yet assessed — no interview on file.'\n"
-    "5. dimensions.assessment — no assessment has been taken yet. Set score to null and "
-    "rationale to 'Not yet assessed — no assessment on file.'\n\n"
+    "relevance to the JD's stack).\n"
+    "3. dimensions.leetcode — 0-100 from verified LeetCode/Codeforces DSA signal.\n"
+    "4. dimensions.interview — when available, it comes from the PRACTICE INTERVIEW SIGNAL "
+    "block: score should be approximately its aggregated score, and the rationale MUST state "
+    "the attempt count and confidence level (e.g. 'Based on 5 completed practice interviews, "
+    "medium confidence'). These are the candidate's own practice sessions, NOT an interview "
+    "run by this company — never describe them as a company interview result.\n"
+    "5. dimensions.assessment — scored only when marked AVAILABLE.\n"
+    "For an UNAVAILABLE dimension, set score to null and rationale to 'No data.'\n\n"
     "skills_match — compare the JD's required skills against everything credible in the resume "
     "+ verified portfolio. matched / missing are skill names; coverage_pct = matched / total "
     "required, 0-100.\n\n"
     "placement_probability — 0-100, the chance this candidate would actually be placed for "
     "THIS role. Weigh the dimensions BY THE JOB'S WEIGHT CONFIG you were given: a job that "
     "weights LeetCode heavily should punish a weak/absent LeetCode signal much harder than a "
-    "job that weights it lightly. Dimensions with null scores (interview/assessment, or a "
-    "missing platform) should be treated as 'unknown', not zero — lower confidence, not an "
-    "automatic fail. Be realistic and calibrated, not generous.\n\n"
+    "job that weights it lightly. UNAVAILABLE dimensions should be treated as 'unknown', not "
+    "zero — lower confidence, not an automatic fail. Be realistic and calibrated, not "
+    "generous.\n\n"
     "recruiter_verdict.recommendation must be exactly one of: advance, consider, hold, reject.\n"
     "Never wrap the JSON in prose or markdown fences."
 )
@@ -195,6 +212,157 @@ SYSTEM_INSTRUCTION = (
 
 def _truncate(text: str, limit: int = 12000) -> str:
     return text if len(text) <= limit else text[:limit] + "\n…[truncated]"
+
+
+class ScoringValidationError(ValueError):
+    """The model's output failed strict validation on every allowed attempt.
+    The scoring pipeline marks the application 'scoring_failed'."""
+
+
+# ── Data availability (decided in code, never by the model) ──────────
+
+def _portfolio_part(portfolio_metrics: Any, key: str) -> Any:
+    if portfolio_metrics is None:
+        return None
+    if isinstance(portfolio_metrics, dict):
+        return portfolio_metrics.get(key)
+    return getattr(portfolio_metrics, key, None)
+
+
+def available_dimensions(
+    *,
+    resume_text: Optional[str],
+    portfolio_metrics: Any,
+    mock_interview_signal: Optional[Dict[str, Any]],
+    has_assessment_data: bool = False,
+) -> Dict[str, bool]:
+    """Which of the five dimensions have real data, from the inputs alone.
+
+    * resume     — non-empty parsed resume text.
+    * github     — verified GitHub metrics in the cached portfolio.
+    * leetcode   — verified LeetCode OR Codeforces metrics (the DSA signal).
+    * interview  — a practice-interview signal exists (see
+                   interview_signal_service: practice sessions only).
+    * assessment — no assessment data reaches scoring today: scoring runs once,
+                   at apply time, before any online assessment, and nothing
+                   re-scores afterwards. The flag is here for that later step.
+    """
+    return {
+        "resume": bool((resume_text or "").strip()),
+        "github": bool(_portfolio_part(portfolio_metrics, "github")),
+        "leetcode": bool(
+            _portfolio_part(portfolio_metrics, "leetcode")
+            or _portfolio_part(portfolio_metrics, "codeforces")
+        ),
+        "interview": bool(mock_interview_signal),
+        "assessment": bool(has_assessment_data),
+    }
+
+
+def _availability_text(available: Dict[str, bool]) -> str:
+    lines = ["DATA AVAILABILITY (decided by the platform — final):"]
+    for dim in _DIMENSIONS:
+        lines.append(f"  {dim}: {'AVAILABLE' if available.get(dim) else 'UNAVAILABLE — score must be null'}")
+    return "\n".join(lines) + "\n"
+
+
+def parse_scoring_output(raw: str, available: Dict[str, bool]) -> JobScoringResult:
+    """Strictly validate one model answer. Raises ScoringValidationError when
+    it does not match the schema, or when an AVAILABLE dimension has no score
+    (a scored composite would then silently drop that weight)."""
+    raw = (raw or "").strip()
+    raw = re.sub(r"^```json\s*", "", raw, flags=re.IGNORECASE)
+    raw = re.sub(r"\s*```$", "", raw).strip()
+    try:
+        result = JobScoringResult.model_validate_json(raw)
+    except ValidationError as exc:
+        raise ScoringValidationError(f"Model output failed schema validation: {exc}") from exc
+    missing = [d for d in _DIMENSIONS if available.get(d) and getattr(result.dimensions, d).score is None]
+    if missing:
+        raise ScoringValidationError(f"Model returned no score for available dimension(s): {', '.join(missing)}")
+    return result
+
+
+# ── Server-side enforcement ──────────────────────────────────────────
+
+_PRACTICE_NOTE = "Practice AI interviews only (not an interview run by this company)."
+
+
+@dataclass(frozen=True)
+class ScoringOutcome:
+    result: JobScoringResult              # with unavailable dimensions forced to null
+    weighted_composite: float             # recomputed here, over available dimensions only
+    weight_coverage_pct: float            # sum of the ORIGINAL weights of available dimensions
+    unavailable_dimensions: List[str]     # in _DIMENSIONS order
+
+
+def weight_coverage(weights: Dict[str, int], available: Dict[str, bool]) -> float:
+    """Share of the recruiter's weighting that had data, as a percentage."""
+    total = sum(max(0, int(weights.get(_WEIGHT_KEYS[d], 0) or 0)) for d in _DIMENSIONS)
+    if total <= 0:
+        return 0.0
+    covered = sum(
+        max(0, int(weights.get(_WEIGHT_KEYS[d], 0) or 0)) for d in _DIMENSIONS if available.get(d)
+    )
+    return round(covered * 100.0 / total, 2)
+
+
+def finalize_scoring(
+    result: JobScoringResult, weights: Dict[str, int], available: Dict[str, bool]
+) -> ScoringOutcome:
+    """Apply the code's decision to the model's answer. Every unavailable
+    dimension is forced to null with a fixed rationale — even if the model
+    returned a number for it — and the composite is recomputed from the
+    available dimensions only, with their weights renormalized to 100."""
+    dims = result.dimensions.model_copy(deep=True)
+    unavailable: List[str] = []
+    for dim in _DIMENSIONS:
+        current: DimensionScore = getattr(dims, dim)
+        if not available.get(dim):
+            unavailable.append(dim)
+            setattr(dims, dim, DimensionScore(
+                score=None,
+                rationale="No data for this dimension — excluded from the score.",
+                evidence=[],
+            ))
+        elif dim == "interview" and not current.rationale.startswith(_PRACTICE_NOTE):
+            # The only interview data scoring sees is the candidate's own practice
+            # sessions; say so in the stored result, whatever the model wrote.
+            setattr(dims, dim, current.model_copy(update={
+                "rationale": f"{_PRACTICE_NOTE} {current.rationale}".strip(),
+            }))
+    enforced = result.model_copy(update={"dimensions": dims})
+    return ScoringOutcome(
+        result=enforced,
+        weighted_composite=compute_weighted_composite(dims, weights),
+        weight_coverage_pct=weight_coverage(weights, available),
+        unavailable_dimensions=unavailable,
+    )
+
+
+# ── Model call ───────────────────────────────────────────────────────
+
+_TRANSIENT_TOKENS = ("429", "503", "504", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED")
+
+
+async def _generate_raw(client: genai.Client, contents: List[Any], config: Any) -> str:
+    """One answer from the first model that responds. Falls through the model
+    list only on transient errors (rate limit / unavailable / timeout)."""
+    last_error: Optional[Exception] = None
+    for model_name in _MODEL_CANDIDATES:
+        try:
+            logger.info("Job scoring with model: %s", model_name)
+            response = await client.aio.models.generate_content(
+                model=model_name, contents=contents, config=config,
+            )
+            return response.text or ""
+        except Exception as exc:  # noqa: BLE001 — mirror resume_analyzer_agent fallback
+            last_error = exc
+            if any(tok in str(exc) for tok in _TRANSIENT_TOKENS):
+                logger.warning("Model %s failed (%s) — trying next fallback…", model_name, type(exc).__name__)
+                continue
+            raise
+    raise ValueError(f"Job scoring failed after all model fallbacks: {last_error}") from last_error
 
 
 async def score_application(
@@ -205,10 +373,14 @@ async def score_application(
     job: Dict[str, Any],
     required_skills: List[str],
     weights: Dict[str, int],
+    available: Dict[str, bool],
     mock_interview_signal: Optional[Dict[str, Any]] = None,
 ) -> JobScoringResult:
-    """Run the job-scoped Gemini evaluation. Raises RuntimeError (no API key),
-    ValueError (unparseable output), or the underlying SDK error."""
+    """Run the job-scoped Gemini evaluation. ``available`` comes from
+    ``available_dimensions`` and is passed to the model as a fixed fact.
+    Raises RuntimeError (no API key), ScoringValidationError (invalid output
+    twice), ValueError (every model failed), or the underlying SDK error.
+    The caller must still run ``finalize_scoring`` on the result."""
     client = _get_client()
 
     weights_text = (
@@ -240,6 +412,7 @@ async def score_application(
     contents: List[Any] = [
         jd_text,
         weights_text,
+        _availability_text(available),
         "CANDIDATE RESUME TEXT:\n" + _truncate(resume_text or "(no resume text on file)"),
         "CANDIDATE VERIFIED PORTFOLIO METRICS (GitHub / LeetCode / Codeforces) JSON:\n"
         + _as_json(portfolio_metrics),
@@ -247,11 +420,12 @@ async def score_application(
         + _as_json(prior_resume_audit),
     ]
 
-    if mock_interview_signal:
+    if mock_interview_signal and available.get("interview"):
         contents.append(
-            "MOCK INTERVIEW SIGNAL (recency-weighted aggregate of the candidate's COMPLETED "
-            "AI Interview Studio practice sessions — general interviewing ability, not job-"
-            "specific; use this as the basis for dimensions.interview):\n"
+            "PRACTICE INTERVIEW SIGNAL (recency-weighted aggregate of the candidate's own "
+            "COMPLETED AI Interview Studio PRACTICE sessions — general interviewing ability, "
+            "not job-specific and not an interview run by this company; use this as the "
+            "basis for dimensions.interview):\n"
             f"  aggregated_score: {mock_interview_signal.get('score')}\n"
             f"  confidence: {mock_interview_signal.get('confidence')}\n"
             f"  completed_sessions_counted: {mock_interview_signal.get('attempts_counted')}\n"
@@ -262,33 +436,23 @@ async def score_application(
         system_instruction=SYSTEM_INSTRUCTION,
         response_mime_type="application/json",
         response_schema=_RESPONSE_SCHEMA,
-        temperature=0.2,
+        temperature=0.0,
         max_output_tokens=8192,
         http_options=genai_types.HttpOptions(timeout=60_000),
     )
 
-    last_error: Optional[Exception] = None
-    for model_name in _MODEL_CANDIDATES:
+    last_error: Optional[ScoringValidationError] = None
+    for attempt in range(1, _MAX_VALIDATION_ATTEMPTS + 1):
+        raw = await _generate_raw(client, contents, config)
         try:
-            logger.info("Job scoring with model: %s", model_name)
-            response = await client.aio.models.generate_content(
-                model=model_name, contents=contents, config=config,
-            )
-            raw = (response.text or "").strip()
-            raw = re.sub(r"^```json\s*", "", raw, flags=re.IGNORECASE)
-            raw = re.sub(r"\s*```$", "", raw).strip()
-            return JobScoringResult.model_validate_json(raw)
-        except Exception as exc:  # noqa: BLE001 — mirror resume_analyzer_agent fallback
+            return parse_scoring_output(raw, available)
+        except ScoringValidationError as exc:
             last_error = exc
-            err = str(exc)
-            if any(
-                tok in err
-                for tok in ("429", "503", "504", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "DEADLINE_EXCEEDED")
-            ) or "validation error" in err.lower() or "json" in err.lower():
-                logger.warning("Model %s failed (%s) — trying next fallback…", model_name, type(exc).__name__)
-                continue
-            raise
-    raise ValueError(f"Job scoring failed after all model fallbacks: {last_error}") from last_error
+            logger.warning("Job scoring output invalid (attempt %d/%d): %s",
+                           attempt, _MAX_VALIDATION_ATTEMPTS, exc)
+    raise ScoringValidationError(
+        f"Job scoring output invalid after {_MAX_VALIDATION_ATTEMPTS} attempts: {last_error}"
+    ) from last_error
 
 
 def compute_weighted_composite(

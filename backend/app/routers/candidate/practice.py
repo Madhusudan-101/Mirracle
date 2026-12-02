@@ -13,8 +13,9 @@ import asyncio
 import logging
 
 import httpx
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 
+from ...deps import get_current_user
 from ...services.candidate.leetcode_service import (
     PracticeRecommendations,
     WeakTopic,
@@ -25,7 +26,10 @@ from ...services.candidate.practice_ranking import rank_weak_topics
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter(prefix="/api/practice", tags=["practice"])
+# Login required on every route. These call GitHub / LeetCode / Codeforces
+# (not an LLM) using the server's own credentials and rate limits, so they are
+# not open to anonymous callers. No daily LLM quota: they never call Gemini.
+router = APIRouter(prefix="/api/practice", tags=["practice"], dependencies=[Depends(get_current_user)])
 
 
 async def _fetch_topic_with_questions(tag: dict, questions_per_topic: int) -> WeakTopic:
