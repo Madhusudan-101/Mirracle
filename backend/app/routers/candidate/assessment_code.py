@@ -37,6 +37,7 @@ from .assessment import (
     allowed_languages,
     format_args,
     load_problems,
+    problem_for,
 )
 
 log = logging.getLogger(__name__)
@@ -113,12 +114,13 @@ def _current_question(application_id: str, question_id: str, user: dict) -> tupl
         raise HTTPException(status_code=409, detail="This section's time is up.")
     section = sections[int(settled["current_section"]) - 1]
     question = _first(
-        db_client.table("oa_questions").select("id, qtype, points, problem_id, title")
+        db_client.table("oa_questions").select("id, qtype, points, problem_id, problem_pool, title")
         .eq("id", question_id).eq("section_id", section["id"]).limit(1).execute()
     )
     if not question or question["qtype"] != "coding" or not question.get("problem_id"):
         raise HTTPException(status_code=404, detail="Question isn't a coding question in the current section.")
-    problem = load_problems([question["problem_id"]]).get(question["problem_id"])
+    problem_id = problem_for(settled, question)     # this candidate's draw for a pooled question
+    problem = load_problems([problem_id]).get(problem_id)
     if not problem:
         raise HTTPException(status_code=404, detail="Problem not found.")
     return settled, question, problem
