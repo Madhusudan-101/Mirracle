@@ -23,11 +23,16 @@ def main() -> None:
     problems = json.load(open(path))
     for p in problems:
         tests = p.pop("tests")
+        # Platform library (company_id NULL). status mirrors validated so the problem is
+        # usable even when the seed is loaded after online_assessment_authoring_migration.sql.
+        p["status"] = "validated" if p["validated"] else "draft"
         db_client.table("oa_problems").upsert(p, on_conflict="id").execute()
         db_client.table("oa_problem_tests").delete().eq("problem_id", p["id"]).execute()
         db_client.table("oa_problem_tests").insert(
             [{"problem_id": p["id"], "position": i, "args": t["args"], "expected": t["expected"],
-              "is_visible": t["is_visible"]} for i, t in enumerate(tests, start=1)]
+              "is_visible": t["is_visible"],
+              # Visible examples are shown to candidates, so they earn nothing.
+              "weight": 0 if t["is_visible"] else 1} for i, t in enumerate(tests, start=1)]
         ).execute()
         print(("✓ " if p["validated"] else "· ") + p["id"], f"({len(tests)} tests)")
     ok = sum(1 for p in problems if p["validated"])
