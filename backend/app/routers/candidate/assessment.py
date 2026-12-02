@@ -23,6 +23,7 @@ Semantics (mirrored in the instructions shown to candidates):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -310,7 +311,36 @@ def _sections(assessment_id: str) -> List[dict]:
     return res.data or []
 
 
-_PUBLIC_Q_COLS = "id, section_id, position, qtype, title, prompt, options, starter_code, points, problem_id"
+_PUBLIC_Q_COLS = "id, section_id, position, qtype, title, prompt, options, starter_code, points, problem_id, problem_pool"
+
+
+# ── Question pools ──────────────────────────────────────────────────
+# A coding slot may hold several problems (oa_questions.problem_pool). Each
+# candidate gets ONE of them, drawn with a seeded, reproducible hash of their
+# application and the question, and stored on the attempt (problem_draw) when
+# they start — so reloads, resumes and grading always use the same problem.
+
+def draw_for(application_id: str, question: dict) -> Optional[str]:
+    pool = [p for p in (question.get("problem_pool") or []) if p]
+    if not pool:
+        return question.get("problem_id")
+    digest = hashlib.sha256(f"oa-pool-v1:{application_id}:{question['id']}".encode()).digest()
+    return pool[int.from_bytes(digest[:8], "big") % len(pool)]
+
+
+def draw_problems(application_id: str, questions: List[dict]) -> Dict[str, str]:
+    return {q["id"]: draw_for(application_id, q) for q in questions if q.get("problem_pool")}
+
+
+def problem_for(attempt: dict, question: dict) -> Optional[str]:
+    """The problem THIS candidate answers for `question`. Single-problem questions
+    are unchanged; a pool uses the stored draw (recomputed identically if an
+    attempt predates pools)."""
+    pool = question.get("problem_pool") or []
+    if not pool:
+        return question.get("problem_id")
+    drawn = (attempt.get("problem_draw") or {}).get(question["id"])
+    return drawn if drawn in pool else draw_for(attempt["application_id"], question)
 
 
 def _questions_for(section_ids: List[str], *, with_key: bool = False) -> Dict[str, List[dict]]:
@@ -640,10 +670,12 @@ def start_route(
                 detail="This assessment requires camera monitoring. Agree to it on the instructions page to start.",
             )
         now = _now().isoformat()
+        all_questions = [q for qs in _questions_for([s["id"] for s in sections]).values() for q in qs]
         try:
             attempt = _first(
                 db_client.table("oa_attempts")
                 .insert({
+                    "problem_draw": draw_problems(application_id, all_questions) or None,
                     "application_id": application_id,
                     "student_id": current_user["id"],
                     "assessment_id": assessment["id"],
@@ -746,7 +778,7 @@ def _question_out(q: dict, problem: Optional[dict], saved: dict) -> OAQuestionOu
         id=q["id"],
         position=q["position"],
         qtype=q["qtype"],
-        title=q["title"],
+        title=problem["title"] if problem else q["title"],
         prompt=prompt,
         options=q.get("options"),
         starter_code=starter,
@@ -766,7 +798,8 @@ def _session(attempt: dict, sections: List[dict]) -> OASessionOut:
 
     section = sections[int(attempt["current_section"]) - 1]
     questions = _questions_for([section["id"]]).get(section["id"], [])
-    problems = load_problems([q["problem_id"] for q in questions if q.get("problem_id")])
+    chosen = {q["id"]: problem_for(attempt, q) for q in questions if q.get("problem_id")}
+    problems = load_problems(list(chosen.values()))
     saved = {
         a["question_id"]: a
         for a in (
@@ -797,7 +830,7 @@ def _session(attempt: dict, sections: List[dict]) -> OASessionOut:
             duration_minutes=int(section["duration_minutes"]),
             deadline=_section_deadline(attempt, section).isoformat(),
             questions=[
-                _question_out(q, problems.get(q.get("problem_id")), saved.get(q["id"]) or {})
+                _question_out(q, problems.get(chosen.get(q["id"])), saved.get(q["id"]) or {})
                 for q in questions
             ],
         ),

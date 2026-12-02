@@ -41,7 +41,7 @@ from ...deps import db_client, require_company_role
 from ...services.candidate import oa_judge, oa_similarity, oa_snapshots
 from ...services.candidate.oa_bank import template_sections
 from ...services.notifications import oa_emails
-from ..candidate.assessment import _first, _parse_ts, format_args, provision_template
+from ..candidate.assessment import _first, _parse_ts, format_args, problem_for, provision_template
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/company", tags=["company-oa"])
@@ -62,8 +62,13 @@ class McqIn(BaseModel):
     points: int = Field(default=10, ge=0, le=1000)
 
 
+MAX_POOL = 10
+
+
 class QuestionIn(BaseModel):
     problem_id: Optional[str] = None
+    # A pool: each candidate is given one of these problems (drawn per candidate, stable).
+    problem_ids: Optional[List[str]] = Field(default=None, min_length=2, max_length=MAX_POOL)
     points: Optional[int] = Field(default=None, ge=0, le=1000)
     mcq: Optional[McqIn] = None
 
@@ -165,7 +170,8 @@ def _definition(assessment: dict) -> Dict[str, Any]:
                 "duration_minutes": int(s["duration_minutes"]),
                 "questions": [
                     {"position": q["position"], "qtype": q["qtype"], "title": q["title"],
-                     "points": int(q["points"]), "problem_id": q.get("problem_id")}
+                     "points": int(q["points"]), "problem_id": q.get("problem_id"),
+                     "problem_ids": q.get("problem_pool") or None}
                     for q in by_sec.get(s["id"], [])
                 ],
             }
@@ -219,6 +225,7 @@ def _validate_and_build(sections: List[SectionIn], company_id: str) -> List[dict
     """Turn the request into insertable rows, checking every library problem:
     it must be the platform's or this company's own, active and validated."""
     wanted = {q.problem_id for s in sections for q in s.questions if q.problem_id}
+    wanted |= {pid for s in sections for q in s.questions for pid in (q.problem_ids or [])}
     problems = {}
     if wanted:
         rows = db_client.table("oa_problems") \
@@ -229,9 +236,25 @@ def _validate_and_build(sections: List[SectionIn], company_id: str) -> List[dict
     for s in sections:
         qs = []
         for i, q in enumerate(s.questions, start=1):
-            if bool(q.problem_id) == bool(q.mcq):
-                raise HTTPException(status_code=422, detail=f"Question {i} in '{s.title}' needs exactly one of problem_id or mcq.")
-            if q.problem_id:
+            if sum(bool(x) for x in (q.problem_id, q.problem_ids, q.mcq)) != 1:
+                raise HTTPException(status_code=422, detail=f"Question {i} in '{s.title}' needs exactly one of problem_id, problem_ids or mcq.")
+            if q.problem_ids:
+                if s.kind == "mcq":
+                    raise HTTPException(status_code=422, detail=f"'{s.title}' is a multiple-choice section; coding problems go in a coding/SQL section.")
+                pool = list(dict.fromkeys(q.problem_ids))
+                if len(pool) != len(q.problem_ids):
+                    raise HTTPException(status_code=422, detail=f"Question {i} in '{s.title}': a pool can't list the same problem twice.")
+                for pid in pool:
+                    p = problems.get(pid)
+                    if not p or not p["active"]:
+                        raise HTTPException(status_code=422, detail=f"Unknown problem '{pid}'.")
+                    if not is_usable_problem(p):
+                        raise HTTPException(status_code=422, detail=f"Problem '{pid}' hasn't been validated yet.")
+                first = problems[pool[0]]
+                qs.append({"position": i, "qtype": "coding", "title": f"{first['title']} (pool of {len(pool)})"[:200],
+                           "prompt": first["statement_html"], "problem_id": first["id"], "problem_pool": pool,
+                           "points": q.points if q.points is not None else 100})
+            elif q.problem_id:
                 if s.kind == "mcq":
                     raise HTTPException(status_code=422, detail=f"'{s.title}' is a multiple-choice section; coding problems go in a coding/SQL section.")
                 p = problems.get(q.problem_id)
@@ -611,13 +634,19 @@ def result_detail(
     for s in subs:
         by_q.setdefault(s["question_id"], []).append(s)
 
+    drawn = {q["id"]: problem_for(attempt, q) for q in questions if q["qtype"] == "coding" and q.get("problem_id")}
+    titles = {p["id"]: p["title"] for p in (
+        db_client.table("oa_problems").select("id, title").in_("id", list(set(drawn.values()))).execute().data or []
+    )} if drawn else {}
     detail_qs = []
     for q in sorted(questions, key=lambda x: (sec_pos.get(x["section_id"], 0), x["position"])):
         ans = answers.get(q["id"]) or {}
         entry: Dict[str, Any] = {
             "section": sec_pos.get(q["section_id"]), "position": q["position"], "qtype": q["qtype"],
-            "title": q["title"], "points": int(q["points"]),
+            "title": titles.get(drawn.get(q["id"])) or q["title"], "points": int(q["points"]),
         }
+        if q["id"] in drawn:
+            entry["problem_id"] = drawn[q["id"]]          # the problem THIS candidate was given
         if q["qtype"] == "mcq":
             chosen = ans.get("answer")
             entry.update({
@@ -729,7 +758,8 @@ def _similarity_inputs(job_id: str, assessment: dict) -> Dict[str, Any]:
                  if q["qtype"] == "coding" and q.get("problem_id")] if sec_pos else []
     qids = [q["id"] for q in questions]
     starters = {p["id"]: (p.get("starter_code") or {}) for p in (
-        db_client.table("oa_problems").select("id, starter_code").in_("id", list({q["problem_id"] for q in questions}))
+        db_client.table("oa_problems").select("id, starter_code").in_(
+            "id", list({pid for q in questions for pid in ([q["problem_id"]] + list(q.get("problem_pool") or []))}))
         .execute().data or [])} if questions else {}
 
     best: Dict[tuple, dict] = {}
@@ -755,14 +785,19 @@ def _similarity_inputs(job_id: str, assessment: dict) -> Dict[str, Any]:
 
 
 def _prepare_solutions(inputs: Dict[str, Any], question: dict) -> Dict[str, "oa_similarity.Solution"]:
+    """Each solution is tagged with the problem that candidate was given; for a
+    pooled question similarity() only compares candidates with the SAME problem."""
     out: Dict[str, oa_similarity.Solution] = {}
     for (attempt_id, qid), sub in inputs["best"].items():
         if qid != question["id"] or sub["language"] not in oa_similarity.LANGUAGES:
             continue
-        app_id = inputs["attempts"][attempt_id]["application_id"]
-        starter = (inputs["starters"].get(question["problem_id"]) or {}).get(sub["language"], "")
+        attempt = inputs["attempts"][attempt_id]
+        app_id = attempt["application_id"]
+        problem_id = problem_for(attempt, question)
+        starter = (inputs["starters"].get(problem_id) or {}).get(sub["language"], "")
         sol = oa_similarity.prepare(app_id, sub["language"], sub["source"], starter)
         sol.draft = bool(sub.get("draft"))
+        sol.problem_id = problem_id
         out[app_id] = sol
     return out
 
@@ -784,7 +819,11 @@ def similarity(
     for q in sorted(inputs["questions"], key=lambda x: (inputs["sec_pos"].get(x["section_id"], 0), x["position"])):
         sols = _prepare_solutions(inputs, q)
         usable = [s for s in sols.values() if s.usable][:MAX_COMPARED_PER_QUESTION]
-        matches = oa_similarity.compare_all(usable, min_similarity)
+        by_problem: Dict[Optional[str], list] = {}
+        for sol in usable:
+            by_problem.setdefault(getattr(sol, "problem_id", None), []).append(sol)
+        matches = [m for group in by_problem.values() for m in oa_similarity.compare_all(group, min_similarity)]
+        matches.sort(key=lambda m: (-m.similarity, -m.raw_overlap, m.a, m.b))
         flagged_pairs += len(matches)
         for m in matches:
             involved.update((m.a, m.b))
