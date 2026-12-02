@@ -1,7 +1,9 @@
 """Company Online Assessment router.
 
-  GET    /company/oa/problems                                   problem library (validated problems only)
-  GET    /company/oa/problems/{problem_id}                      preview one problem
+  GET    /company/oa/problems                                   problem library: the platform's validated
+                                                                problems + this company's own (?include_drafts)
+  GET    /company/oa/problems/{problem_id}                      preview one problem (full detail for an owner)
+  (create / edit / clone / delete of company problems: routers/company/oa_problems.py)
   GET    /company/jobs/{job}/drives/{drive}/assessment          current definition (null if none)
   PUT    /company/jobs/{job}/drives/{drive}/assessment          create / replace (locked once anyone started)
   DELETE /company/jobs/{job}/drives/{drive}/assessment          remove (locked once anyone started)
@@ -172,14 +174,57 @@ def _definition(assessment: dict) -> Dict[str, Any]:
     }
 
 
-def _validate_and_build(sections: List[SectionIn]) -> List[dict]:
-    """Turn the request into insertable rows, checking every library problem."""
+# ── Problem access ──────────────────────────────────────────────────
+# A company sees the platform library (company_id NULL) and its OWN problems —
+# never another company's. "Not visible" and "doesn't exist" look the same (404 /
+# "Unknown problem"), so one company can't probe for another's problem ids.
+
+def can_see_problem(problem: Optional[dict], company_id: str) -> bool:
+    return bool(problem) and (problem.get("company_id") is None or problem.get("company_id") == company_id)
+
+
+def is_usable_problem(problem: dict) -> bool:
+    """Selectable for an assessment: active, validated and (lifecycle) status 'validated'."""
+    return bool(problem.get("active")) and bool(problem.get("validated")) and problem.get("status", "validated") == "validated"
+
+
+def owner_view(p: dict) -> Dict[str, Any]:
+    """Everything an OWNING company may see about its problem, hidden tests and
+    reference solutions included. Never used for a platform problem or for candidates."""
+    tests = db_client.table("oa_problem_tests").select("position, args, expected, is_visible, weight") \
+        .eq("problem_id", p["id"]).order("position", desc=False).execute().data or []
+    solutions = db_client.table("oa_problem_solutions").select("language, source") \
+        .eq("problem_id", p["id"]).execute().data or []
+    return {
+        "id": p["id"], "title": p["title"], "difficulty": p.get("difficulty"), "topics": p.get("topics") or [],
+        "statement_html": p["statement_html"], "constraints_html": p.get("constraints_html") or "",
+        "function_name": p["function_name"], "params": p.get("params") or [],
+        "compare": p.get("compare") or "exact", "languages": p.get("languages") or [],
+        "owner": "company", "status": p.get("status") or "draft", "active": bool(p.get("active")),
+        "visibility": p.get("visibility") or "private", "cloned_from": p.get("cloned_from"),
+        "time_limit_ms": p.get("time_limit_ms"), "memory_mb": p.get("memory_mb"),
+        "validation_report": p.get("validation_report"),
+        "tests": [{"position": t["position"], "args": t["args"], "expected": t["expected"],
+                   "is_visible": bool(t["is_visible"]),
+                   "weight": float(t["weight"]) if t.get("weight") is not None else (0.0 if t["is_visible"] else 1.0)}
+                  for t in tests],
+        "reference_solutions": {r["language"]: r["source"] for r in solutions},
+        "examples": [{"input": format_args(p.get("params") or [], t["args"]), "expected": t["expected"]}
+                     for t in tests if t["is_visible"]],
+        "hidden_test_count": sum(1 for t in tests if not t["is_visible"]),
+    }
+
+
+def _validate_and_build(sections: List[SectionIn], company_id: str) -> List[dict]:
+    """Turn the request into insertable rows, checking every library problem:
+    it must be the platform's or this company's own, active and validated."""
     wanted = {q.problem_id for s in sections for q in s.questions if q.problem_id}
     problems = {}
     if wanted:
-        rows = db_client.table("oa_problems").select("id, title, statement_html, active, validated") \
+        rows = db_client.table("oa_problems") \
+            .select("id, title, statement_html, active, validated, status, company_id") \
             .in_("id", list(wanted)).execute().data or []
-        problems = {r["id"]: r for r in rows}
+        problems = {r["id"]: r for r in rows if can_see_problem(r, company_id)}
     out = []
     for s in sections:
         qs = []
@@ -192,7 +237,7 @@ def _validate_and_build(sections: List[SectionIn]) -> List[dict]:
                 p = problems.get(q.problem_id)
                 if not p or not p["active"]:
                     raise HTTPException(status_code=422, detail=f"Unknown problem '{q.problem_id}'.")
-                if not p["validated"]:
+                if not is_usable_problem(p):
                     raise HTTPException(status_code=422, detail=f"Problem '{q.problem_id}' hasn't been validated yet.")
                 qs.append({"position": i, "qtype": "coding", "title": p["title"], "prompt": p["statement_html"],
                            "problem_id": p["id"], "points": q.points if q.points is not None else 100})
@@ -216,26 +261,48 @@ def list_problems(
     difficulty: Optional[str] = Query(default=None, pattern="^(Easy|Medium|Hard)$"),
     topic: Optional[str] = Query(default=None, max_length=80),
     limit: int = Query(default=100, ge=1, le=300),
+    include_drafts: bool = Query(default=False),
+    mine: bool = Query(default=False),
     current_user: dict = Depends(require_company_role),
 ) -> List[Dict[str, Any]]:
-    _company(current_user)
-    rows = db_client.table("oa_problems").select("id, title, difficulty, topics, languages") \
-        .eq("active", True).eq("validated", True).order("title", desc=False).execute().data or []
+    """Validated platform problems + this company's own validated problems.
+    include_drafts=true adds the company's own drafts / rejected ones (authoring
+    screen); mine=true limits the list to the company's own. Another company's
+    problems never appear."""
+    company = _company(current_user)
+    rows = db_client.table("oa_problems") \
+        .select("id, title, difficulty, topics, languages, company_id, status, validated, active, cloned_from") \
+        .eq("active", True).order("title", desc=False).execute().data or []
     needle = (q or "").strip().lower()
-    out = [
-        r for r in rows
-        if (not needle or needle in r["title"].lower() or needle in r["id"])
-        and (not difficulty or r.get("difficulty") == difficulty)
-        and (not topic or topic in (r.get("topics") or []))
-    ]
+    out = []
+    for r in rows:
+        own = r.get("company_id") == company["id"]
+        if not can_see_problem(r, company["id"]) or (mine and not own):
+            continue
+        if not is_usable_problem(r) and not (own and include_drafts):
+            continue
+        if needle and needle not in r["title"].lower() and needle not in r["id"]:
+            continue
+        if (difficulty and r.get("difficulty") != difficulty) or (topic and topic not in (r.get("topics") or [])):
+            continue
+        out.append({
+            "id": r["id"], "title": r["title"], "difficulty": r.get("difficulty"), "topics": r.get("topics") or [],
+            "languages": r.get("languages") or [], "owner": "company" if own else "platform",
+            "status": r.get("status") or ("validated" if r.get("validated") else "draft"),
+            "cloned_from": r.get("cloned_from"),
+        })
     return out[:limit]
 
 
 @router.get("/oa/problems/{problem_id}")
 def problem_preview(problem_id: str, current_user: dict = Depends(require_company_role)) -> Dict[str, Any]:
-    _company(current_user)
-    p = _first(db_client.table("oa_problems").select("*").eq("id", problem_id).eq("active", True).limit(1).execute())
-    if not p:
+    company = _company(current_user)
+    p = _first(db_client.table("oa_problems").select("*").eq("id", problem_id).limit(1).execute())
+    if not can_see_problem(p, company["id"]):
+        raise HTTPException(status_code=404, detail="Problem not found.")
+    if p.get("company_id") == company["id"]:
+        return owner_view(p)        # the owner sees its hidden tests, solutions and report
+    if not p.get("active"):
         raise HTTPException(status_code=404, detail="Problem not found.")
     tests = db_client.table("oa_problem_tests").select("position, args, expected, is_visible") \
         .eq("problem_id", problem_id).order("position", desc=False).execute().data or []
@@ -246,6 +313,8 @@ def problem_preview(problem_id: str, current_user: dict = Depends(require_compan
         "examples": [{"input": format_args(p.get("params") or [], t["args"]), "expected": t["expected"]}
                      for t in tests if t["is_visible"]],
         "hidden_test_count": sum(1 for t in tests if not t["is_visible"]),
+        "owner": "platform",
+        "status": p.get("status") or ("validated" if p.get("validated") else "draft"),
     }
 
 
@@ -266,10 +335,10 @@ def put_assessment(
     job_id: str, drive_id: str, body: AssessmentIn,
     current_user: dict = Depends(require_company_role),
 ) -> Dict[str, Any]:
-    _, drive = _owned_drive(job_id, drive_id, current_user)
+    job, drive = _owned_drive(job_id, drive_id, current_user)
     if bool(body.template) == bool(body.sections):
         raise HTTPException(status_code=422, detail="Provide either a template or a list of sections.")
-    built = _validate_and_build(body.sections) if body.sections else None
+    built = _validate_and_build(body.sections, job["company_id"]) if body.sections else None
 
     existing = _assessment(drive)
     if existing and _locked(existing["id"]):
