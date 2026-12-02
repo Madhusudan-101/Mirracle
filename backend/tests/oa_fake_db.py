@@ -21,6 +21,7 @@ class Q:
     def lt(self, c, v): self.f.append(lambda r: str(r.get(c)) < str(v)); return self
     def neq(self, c, v): self.f.append(lambda r: r.get(c) != v); return self
     def in_(self, c, vs): s = set(vs); self.f.append(lambda r: r.get(c) in s); return self
+    def contains(self, c, vs): s = set(vs); self.f.append(lambda r: s <= set(r.get(c) or [])); return self
     def order(self, c, desc=False): self.ord = (c, desc); return self
     def limit(self, n): self.lim = n; return self
     def insert(self, p): self.op, self.payload = "insert", p; return self
@@ -64,3 +65,18 @@ class Q:
 class FakeDB:
     def __init__(self): self.store = {}
     def table(self, n): return Q(self.store, n)
+
+    def rpc(self, name, params=None):
+        """public.consume_llm_quota (db/llm_usage_migration.sql): count while below the limit."""
+        assert name == "consume_llm_quota", name
+        p = params or {}
+        rows = self.store.setdefault("llm_usage_daily", [])
+        key = (p["p_user_id"], p["p_route_group"], p["p_usage_date"])
+        row = next((r for r in rows if (r["user_id"], r["route_group"], r["usage_date"]) == key), None)
+        if row is None:
+            row = {"user_id": key[0], "route_group": key[1], "usage_date": key[2], "call_count": 0}
+            rows.append(row)
+        allowed = row["call_count"] < (p["p_limit"] or 0)
+        if allowed:
+            row["call_count"] += 1
+        return SimpleNamespace(execute=lambda: SimpleNamespace(data=[{"allowed": allowed, "used": row["call_count"]}]))
