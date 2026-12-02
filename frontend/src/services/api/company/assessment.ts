@@ -2,8 +2,12 @@
  * Online Assessment API — company side. Everything is scoped server-side to
  * the caller's own company through the job/drive.
  *
- *   GET    /company/oa/problems[?q&difficulty&topic]          validated problem library
- *   GET    /company/oa/problems/{id}                          preview
+ *   GET    /company/oa/problems[?q&difficulty&topic&include_drafts]  platform library + this company's own
+ *   GET    /company/oa/problems/{id}                          preview (full detail for an own problem)
+ *   POST   /company/oa/problems                               create + validate a company problem
+ *   PUT    /company/oa/problems/{id}                          edit + re-validate
+ *   POST   /company/oa/problems/{id}/clone                    private, editable copy
+ *   DELETE /company/oa/problems/{id}                          delete (archived if an assessment uses it)
  *   GET|PUT|DELETE /company/jobs/{job}/drives/{drive}/assessment
  *   GET|POST       .../assessment/invites     (+ /{app}/resend, DELETE /{app})
  *   POST           .../assessment/remind
@@ -27,7 +31,10 @@ import type {
   InviteResult,
   InviteRow,
   LibraryProblem,
+  OwnedProblem,
+  ProblemAuthoringInput,
   ProblemPreview,
+  ValidationReport,
   ResultDetail,
   ResultRow,
   Results,
@@ -157,12 +164,95 @@ function toPayload(d: AssessmentDraft): Raw {
   };
 }
 
+export function normalizeReport(r: Raw | null | undefined): ValidationReport | null {
+  if (!r) return null;
+  return {
+    ok: Boolean(r.ok),
+    status: (r.status as ValidationReport["status"]) ?? (r.ok ? "validated" : "rejected"),
+    checkedAt: (r.checked_at as string) ?? "",
+    rules: ((r.rules as Raw[]) ?? []).map((x) => ({
+      rule: x.rule as string,
+      ok: Boolean(x.ok),
+      message: x.message as string,
+    })),
+    errors: (r.errors as string[]) ?? [],
+    notes: (r.notes as string[]) ?? [],
+    languages: (r.languages as string[]) ?? [],
+    cases: ((r.cases as Raw[]) ?? []).map((c) => ({
+      position: Number(c.position),
+      args: (c.args as unknown[]) ?? [],
+      isVisible: Boolean(c.is_visible),
+      weight: Number(c.weight ?? 0),
+      output: c.output,
+      error: (c.error as string | undefined) ?? undefined,
+    })),
+  };
+}
+
+function normalizeOwned(r: Raw): OwnedProblem {
+  const tests = ((r.tests as Raw[]) ?? []).map((t) => ({
+    position: Number(t.position),
+    args: (t.args as unknown[]) ?? [],
+    expected: t.expected,
+    isVisible: Boolean(t.is_visible),
+    weight: Number(t.weight ?? 0),
+  }));
+  const report = normalizeReport(r.validation_report as Raw | null);
+  return {
+    id: r.id as string,
+    title: r.title as string,
+    difficulty: (r.difficulty as OwnedProblem["difficulty"]) ?? null,
+    topics: (r.topics as string[]) ?? [],
+    statementHtml: r.statement_html as string,
+    constraintsHtml: (r.constraints_html as string) ?? "",
+    functionName: r.function_name as string,
+    params: (r.params as string[]) ?? [],
+    compare: (r.compare as OwnedProblem["compare"]) ?? "exact",
+    timeLimitMs: r.time_limit_ms == null ? null : Number(r.time_limit_ms),
+    memoryMb: r.memory_mb == null ? null : Number(r.memory_mb),
+    referenceSolutions: (r.reference_solutions as OwnedProblem["referenceSolutions"]) ?? {},
+    // Editable inputs: the stored tests, or (when outputs couldn't be produced) the last report's cases.
+    tests: (tests.length ? tests : (report?.cases ?? [])).map((t) => ({
+      args: t.args,
+      isVisible: t.isVisible,
+      weight: t.weight,
+    })),
+    storedTests: tests,
+    status: (r.status as OwnedProblem["status"]) ?? "draft",
+    active: Boolean(r.active),
+    clonedFrom: (r.cloned_from as string | null) ?? null,
+    languages: (r.languages as string[]) ?? [],
+    validationReport: report,
+  };
+}
+
+function toProblemPayload(p: ProblemAuthoringInput): Raw {
+  return {
+    title: p.title,
+    difficulty: p.difficulty,
+    topics: p.topics,
+    statement_html: p.statementHtml,
+    constraints_html: p.constraintsHtml,
+    function_name: p.functionName,
+    params: p.params,
+    compare: p.compare,
+    time_limit_ms: p.timeLimitMs,
+    memory_mb: p.memoryMb,
+    reference_solutions: Object.fromEntries(
+      Object.entries(p.referenceSolutions).filter(([, src]) => src && src.trim()),
+    ),
+    tests: p.tests.map((t) => ({ args: t.args, is_visible: t.isVisible, weight: t.weight })),
+  };
+}
+
 export const companyAssessmentService = {
   listProblems: (
-    params: { q?: string; difficulty?: string; topic?: string } = {},
+    params: { q?: string; difficulty?: string; topic?: string; includeDrafts?: boolean } = {},
   ): Promise<LibraryProblem[]> => {
     const qs = new URLSearchParams();
-    Object.entries(params).forEach(([k, v]) => v && qs.set(k, v));
+    const { includeDrafts, ...rest } = params;
+    Object.entries(rest).forEach(([k, v]) => v && qs.set(k, v));
+    if (includeDrafts) qs.set("include_drafts", "true");
     return request<Raw[]>(`/company/oa/problems${qs.size ? `?${qs}` : ""}`).then((rows) =>
       rows.map((r) => ({
         id: r.id as string,
@@ -170,9 +260,37 @@ export const companyAssessmentService = {
         difficulty: (r.difficulty as LibraryProblem["difficulty"]) ?? null,
         topics: (r.topics as string[]) ?? [],
         languages: (r.languages as string[]) ?? [],
+        owner: (r.owner as LibraryProblem["owner"]) ?? "platform",
+        status: (r.status as LibraryProblem["status"]) ?? "validated",
       })),
     );
   },
+
+  /** An own problem in full (hidden tests, reference solutions, last report). */
+  getOwnedProblem: (id: string): Promise<OwnedProblem> =>
+    request<Raw>(`/company/oa/problems/${id}`).then(normalizeOwned),
+
+  /** Create and validate. Resolves with the stored problem — check `status`. */
+  createProblem: (input: ProblemAuthoringInput): Promise<OwnedProblem> =>
+    request<Raw>("/company/oa/problems", { method: "POST", body: toProblemPayload(input) }).then(
+      normalizeOwned,
+    ),
+
+  /** Edit and re-validate. A 422 whose error `detail.validation_report` is set means the
+   *  problem is in use and the failing version was NOT saved. */
+  updateProblem: (id: string, input: ProblemAuthoringInput): Promise<OwnedProblem> =>
+    request<Raw>(`/company/oa/problems/${id}`, {
+      method: "PUT",
+      body: toProblemPayload(input),
+    }).then(normalizeOwned),
+
+  cloneProblem: (id: string): Promise<OwnedProblem> =>
+    request<Raw>(`/company/oa/problems/${id}/clone`, { method: "POST" }).then(normalizeOwned),
+
+  deleteProblem: (id: string): Promise<{ archived: boolean; deleted: boolean }> =>
+    request<{ archived: boolean; deleted: boolean }>(`/company/oa/problems/${id}`, {
+      method: "DELETE",
+    }),
 
   previewProblem: (id: string): Promise<ProblemPreview> =>
     request<Raw>(`/company/oa/problems/${id}`).then((r) => ({

@@ -64,10 +64,13 @@ export interface RequestOptions {
 export class ApiClientError extends Error {
   status: number;
   code?: string;
-  constructor(message: string, status: number, code?: string) {
+  /** The response's `detail` when it is structured (an object), e.g. a validation report. */
+  detail?: unknown;
+  constructor(message: string, status: number, code?: string, detail?: unknown) {
     super(message);
     this.status = status;
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -199,10 +202,20 @@ export async function request<T>(
           )
           .filter(Boolean)
           .join("; ") || res.statusText;
+    } else if (errBody.detail && typeof errBody.detail === "object") {
+      message =
+        (errBody.detail as { message?: string }).message ?? errBody.message ?? res.statusText;
     } else {
       message = errBody.message ?? res.statusText;
     }
-    throw new ApiClientError(message, res.status, errBody.code);
+    throw new ApiClientError(
+      message,
+      res.status,
+      errBody.code,
+      typeof errBody.detail === "object" && !Array.isArray(errBody.detail)
+        ? errBody.detail
+        : undefined,
+    );
   }
   if (res.status === 204) {
     return undefined as T;

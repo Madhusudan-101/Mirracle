@@ -2,15 +2,81 @@ export type SectionKind = "coding" | "sql" | "mcq";
 export type InviteMode = "all" | "invited";
 export type AssessmentTemplate = "coding" | "analytics" | "aptitude";
 
+export type ProblemStatus = "draft" | "validated" | "rejected";
+
 export interface LibraryProblem {
   id: string;
   title: string;
   difficulty: "Easy" | "Medium" | "Hard" | null;
   topics: string[];
   languages: string[];
+  /** "platform" = the shared library; "company" = authored (or cloned) by this company. */
+  owner: "platform" | "company";
+  status: ProblemStatus;
 }
 
-export interface ProblemPreview extends LibraryProblem {
+// ── Company-authored problems ─────────────────────────────────────────
+
+export type ReferenceLanguage = "python" | "javascript" | "java" | "cpp";
+
+/** One test INPUT. Expected outputs are produced on the server from the reference solution. */
+export interface AuthoredTest {
+  args: unknown[];
+  isVisible: boolean;
+  weight: number;
+}
+
+export interface ProblemAuthoringInput {
+  title: string;
+  difficulty: "Easy" | "Medium" | "Hard" | null;
+  topics: string[];
+  statementHtml: string;
+  constraintsHtml: string;
+  functionName: string;
+  params: string[];
+  compare: "exact" | "unordered";
+  timeLimitMs: number | null;
+  memoryMb: number | null;
+  referenceSolutions: Partial<Record<ReferenceLanguage, string>>;
+  tests: AuthoredTest[];
+}
+
+export interface ValidationRule {
+  rule: string;
+  ok: boolean;
+  message: string;
+}
+
+export interface ValidationReport {
+  ok: boolean;
+  status: ProblemStatus;
+  checkedAt: string;
+  rules: ValidationRule[];
+  errors: string[];
+  notes: string[];
+  languages: string[];
+  cases: {
+    position: number;
+    args: unknown[];
+    isVisible: boolean;
+    weight: number;
+    output?: unknown;
+    error?: string;
+  }[];
+}
+
+/** The full view an OWNING company gets of its problem (hidden tests included). */
+export interface OwnedProblem extends ProblemAuthoringInput {
+  id: string;
+  status: ProblemStatus;
+  active: boolean;
+  clonedFrom: string | null;
+  languages: string[];
+  storedTests: (AuthoredTest & { position: number; expected: unknown })[];
+  validationReport: ValidationReport | null;
+}
+
+export interface ProblemPreview extends Omit<LibraryProblem, "owner" | "status"> {
   statementHtml: string;
   constraintsHtml: string;
   examples: { input: string; expected: unknown }[];
