@@ -35,23 +35,28 @@ import app.services.candidate.application_scoring_service as svc  # noqa: E402
 import app.routers.candidate.jobs as cand_jobs  # noqa: E402
 
 
-class _Dim:
-    def __init__(self, s): self.score = s
+def _result():
+    # A real JobScoringResult: the scoring pipeline enforces data availability and recomputes the
+    # composite on it (finalize_scoring), so a duck-typed stand-in no longer works.
+    from app.services.candidate.job_scoring_agent import JobScoringResult
+    dim = lambda s: {"score": s, "rationale": "Stubbed for E2E.", "evidence": []}
+    return JobScoringResult.model_validate({
+        "dimensions": {"resume": dim(80), "github": dim(60), "leetcode": dim(50),
+                       "interview": dim(None), "assessment": dim(None)},
+        "skills_match": {"matched": ["Python"], "missing": [], "coverage_pct": 100},
+        "placement_probability": 72,
+        # The recruiter panel reads recruiter_verdict.label/.recommendation.
+        "recruiter_verdict": {"label": "Strong fit", "recommendation": "advance",
+                              "summary": "Solid backend profile."},
+    })
 
 
-class _Result:
-    dimensions = SimpleNamespace(resume=_Dim(80), github=_Dim(60), leetcode=_Dim(50), interview=_Dim(None), assessment=_Dim(None))
-    placement_probability = 72
-    # The recruiter panel reads recruiter_verdict.label/.recommendation; a stub without it crashed the page
-    # whenever scoring finished before the recruiter opened the job (an intermittent E2E failure).
-    def model_dump(self, mode="json"): return {"placement_probability": 72, "summary": "Solid backend profile.",
-                                               "recruiter_verdict": {"label": "Strong fit", "recommendation": "advance",
-                                                                     "summary": "Solid backend profile."}}
+async def _score(**kw): return _result()
 
-
-async def _score(**kw): return _Result()
-
-_prev = SimpleNamespace(resume_text="Python developer", portfolio={}, result={})
+# GitHub + LeetCode data on file, so those dimensions count (no data would leave them unscored).
+_prev = SimpleNamespace(resume_text="Python developer",
+                        portfolio={"github": {"login": "cara"}, "leetcode": {"total_solved": 120}, "codeforces": None},
+                        result={})
 svc.score_application = _score
 svc.load_previous_analysis = lambda sid: _prev
 cand_jobs.student_has_scoring_inputs = lambda sid: True
