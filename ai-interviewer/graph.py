@@ -1,17 +1,18 @@
 # graph.py
 from dotenv import load_dotenv
 import json
+import logging
 import os
 import traceback
 from typing import TypedDict, Annotated, Sequence, List, Dict
 
 from langgraph.graph import StateGraph, END
+from langgraph.graph.message import add_messages
 from langgraph.checkpoint.memory import InMemorySaver
 from langchain_core.messages import BaseMessage, SystemMessage, HumanMessage, ToolMessage, AIMessage
 from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings
 from langchain_chroma import Chroma
 from langchain_core.tools import tool
-from operator import add as add_messages
 import time
 
 from pydantic import BaseModel, Field
@@ -30,6 +31,13 @@ from reporting import submit_report
 
 load_dotenv(".env.local")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-flash-latest")
+
+logger = logging.getLogger("interviewer.graph")
+
+# Backstop only: with the id-based reducer the stored history grows by a few messages per turn, so a
+# normal interview never gets near this. If something upstream ever replays history again, the prompt
+# sent to Gemini stays bounded instead of growing without limit.
+MAX_HISTORY_MESSAGES = 80
 
 
 # Deliberately lenient: no min/max constraints and defaults everywhere. A model
@@ -61,6 +69,24 @@ class InterviewScores(BaseModel):
     competency_scores: list[CompetencyGrade] = Field(
         default_factory=list, description="Company interviews only: one entry per rubric competency"
     )
+
+
+def cap_history(history: list[BaseMessage], limit: int = MAX_HISTORY_MESSAGES) -> list[BaseMessage]:
+    """Keep only the most recent `limit` messages, starting on a candidate (user) message.
+
+    Starting on a HumanMessage means the window can never open on a ToolMessage whose tool call was
+    cut off, or on an AI tool call whose response was cut off - Gemini rejects both. If the window has
+    no user message at all, it is widened back to the nearest earlier one rather than split a pair."""
+    if len(history) <= limit:
+        return history
+    start = len(history) - limit
+    for i in range(start, len(history)):
+        if isinstance(history[i], HumanMessage):
+            return history[i:]
+    for i in range(start - 1, -1, -1):
+        if isinstance(history[i], HumanMessage):
+            return history[i:]
+    return history[start:]
 
 
 def normalize_domain(raw_text: str) -> str | None:
@@ -437,6 +463,13 @@ def create_workflow(
             )
 
         history = [m for m in state["messages"] if not isinstance(m, SystemMessage)]
+        kept = cap_history(history)
+        logger.info(
+            "call_llm: %d messages in history, sending %d (cap %d)", len(history), len(kept), MAX_HISTORY_MESSAGES
+        )
+        if len(kept) < len(history):
+            logger.warning("call_llm: history over the cap, dropped the oldest %d messages", len(history) - len(kept))
+        history = kept
         if not history:
             # Gemini requires at least one non-system message; seed the very
             # first turn so the LLM has something to respond to.

@@ -17,6 +17,7 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 from consent import has_audio_consent, has_video_consent
 from reconnect import ReconnectGuard, grace_seconds
+from speech_filter import SpeechFilteredGraph
 from graph import create_workflow  # <-- our compiled LangGraph app
 from video_monitor import start_video_check
 
@@ -82,7 +83,11 @@ async def entrypoint(ctx: agents.JobContext):
     # graph state (see the checkpointer note in graph.py) - without it the
     # interview's topic/follow-up progress resets on every single turn.
     thread_config = {"configurable": {"thread_id": ctx.job.room.name}}
-    lg_llm = langchain.LLMAdapter(graph=interview_workflow, config=thread_config)
+    #
+    # The adapter speaks everything it streams, so it is handed a wrapper that lets only the
+    # interviewer's own words through (not tool results such as "Recorded successfully!" - see
+    # speech_filter.py). The raw graph is still used below for state (get_state).
+    lg_llm = langchain.LLMAdapter(graph=SpeechFilteredGraph(interview_workflow), config=thread_config)
 
     # 3) Configure the rest of the realtime pipeline
     # Audio-only (no video avatar) - the avatar's lip-sync rendering added
