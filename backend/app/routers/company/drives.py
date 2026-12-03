@@ -488,7 +488,9 @@ def set_round_status_route(
 
     apps = {a["id"]: a for a in list_applications_for_job(job_id)}
     app = apps.get(application_id)
-    if not app:
+    # A drive belongs to ONE college: only that college's students are in it. An application to the same
+    # job from a student of another college is not this drive's applicant (same 404 as a missing one).
+    if not app or get_profiles_college_map([app["student_id"]]).get(app["student_id"]) != drive["college_id"]:
         raise HTTPException(status_code=404, detail="Application not found.")
 
     try:

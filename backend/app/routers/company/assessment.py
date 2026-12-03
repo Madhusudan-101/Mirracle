@@ -465,7 +465,7 @@ def invite(
         status = oa_emails.send_invite(app_id, start, end)
         db_client.table("oa_invites").update(
             {"email_status": status, "last_emailed_at": datetime.now(timezone.utc).isoformat()}
-        ).eq("application_id", app_id).execute()
+        ).eq("application_id", app_id).eq("assessment_id", assessment["id"]).execute()
         result["invited"] += 1
         result["email"][status] += 1
     return result
@@ -619,7 +619,8 @@ def result_detail(
                      .eq("assessment_id", assessment["id"]).limit(1).execute())
     if not app or not attempt:
         raise HTTPException(status_code=404, detail="No attempt found for that applicant.")
-    inv = _first(db_client.table("oa_invites").select("*").eq("application_id", application_id).limit(1).execute())
+    inv = _first(db_client.table("oa_invites").select("*").eq("application_id", application_id)
+                 .eq("assessment_id", assessment["id"]).limit(1).execute())
     person = get_profiles_basic([app["student_id"]]).get(app["student_id"], {})
 
     definition = _definition(assessment)

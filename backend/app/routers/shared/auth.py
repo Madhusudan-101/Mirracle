@@ -23,9 +23,10 @@ from ...schemas import (
 )
 from ...crud import (
     upsert_profile, get_profile_by_id, update_profile, get_profile_by_email,
-    create_company, get_company_by_owner_id, find_or_create_college_by_name,
+    create_company, get_company_by_owner_id,
 )
 from ...services.admin.events import log_event
+from ...services.college import membership
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/auth", tags=["auth"])
@@ -114,18 +115,17 @@ def _ensure_profile(user_id: str, email: str, role: str,
     the request body or from the token's editable user_metadata, so a missing
     profile plus a privileged role is refused (403) rather than created.
 
-    `college_id` is trusted the SAME way `role` already is here: only ever
-    read from the token's own (self-editable) user_metadata, and only ever
-    used to fill in a BRAND-NEW profile — never to move an existing one. A
-    college's own TPO onboarding invite (services/college/student_access.py)
-    is what sets it; a candidate could set the same metadata key themselves
-    via a forged signup, but that is no more privileged than the `collegeName`
-    they can already self-report via PATCH /auth/profile."""
+    `college_id` comes from the token's own user_metadata, which the account
+    holder can edit, so it is only believed when that college's roster really
+    holds this email (services/college/membership.py) — the thing a TPO's
+    onboarding invite is built from. It only ever fills in a BRAND-NEW profile,
+    never moves an existing one."""
     profile = get_profile_by_id(user_id)
     if profile:
         return profile
     role = role or "candidate"
     _reject_non_public_role(role)
+    college_id = membership.trusted_invite_college(college_id, email) if role == "candidate" else None
     # Auto-create (self-heal) a missing profile row
     return upsert_profile(user_id, {
         "email": email,
@@ -681,14 +681,6 @@ def update_profile_route(
         update_data["interested_roles"] = payload.interestedRoles
     if payload.collegeName is not None:
         update_data["college_name"] = payload.collegeName
-        # Also resolve to a real public.colleges row so restricted-job
-        # visibility can match on profiles.college_id.
-        try:
-            college_id = find_or_create_college_by_name(payload.collegeName)
-            if college_id:
-                update_data["college_id"] = college_id
-        except APIError as e:
-            log.warning("Could not resolve college '%s' for %s: %s", payload.collegeName, user_id, e)
     if payload.graduationYear is not None:
         update_data["graduation_year"] = payload.graduationYear
     if payload.domain is not None:
@@ -717,6 +709,16 @@ def update_profile_route(
 
     try:
         existing = get_profile_by_id(user_id)
+        if payload.collegeName is not None:
+            # `profiles.college_id` is the tenant key, so the name a user types never moves it on its own:
+            # see services/college/membership.py for exactly when a candidate may link themselves.
+            try:
+                linked = membership.college_for_self_report(existing or {"role": role}, email, payload.collegeName)
+            except APIError as e:
+                log.warning("Could not resolve a college for %s: %s", user_id, e)
+                linked = None
+            if linked:
+                update_data["college_id"] = linked
         if existing:
             # Normal partial update
             profile = update_profile(user_id, update_data)

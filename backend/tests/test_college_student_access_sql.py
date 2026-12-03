@@ -41,7 +41,8 @@ _parsed = urlparse(URL)
 SERVER_URL = URL
 TEST_URL = urlunparse(_parsed._replace(path=f"/{DB}"))
 
-MIGRATIONS = BASE_MIGRATIONS + ["db/student_access_and_onboarding_migration.sql"]
+# departments + the other pieces the tenant policies live in (departments was missing, so this test never ran).
+MIGRATIONS = BASE_MIGRATIONS + ["incremental_migration_departments.sql", "db/student_access_and_onboarding_migration.sql"]
 # Prepared, not applied to any real project: removes the "any admin" clause from the College tenant policies.
 HARDENING = "db/college_rls_admin_hardening_migration.sql"
 
@@ -178,7 +179,7 @@ def main() -> int:
     exposed = {t: visible(t) for t in TENANT_TABLES}
     check("(documents the exposure) the existing policies let an admin with no grants read all tenant tables",
           all(n >= 1 for n in exposed.values()), exposed)
-    check("(documents the exposure) ...and read colleges", visible("colleges") == 2)
+    check("(documents the exposure) ...and read every college (the seed migration adds more than the two fixtures)", visible("colleges") >= 2)
     cur.execute("reset role")
 
     print("\n== Apply the prepared hardening migration (twice: it must be idempotent) ==")
