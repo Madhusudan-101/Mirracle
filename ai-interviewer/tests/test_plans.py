@@ -86,12 +86,13 @@ def test_a_rubric_alone_selects_the_company_plan_but_a_known_track_wins_over_non
     assert build_plan("nope") is None
 
 
-def test_practice_tracks_are_unchanged():
+def test_practice_tracks_without_seed_use_legacy_topics():
     for domain in ("ai_ml", "web_dev", "dsa"):
         p = build_plan(domain)
-        assert not p.custom and p.topics is plans.QUESTION_TOPICS[domain]
+        assert not p.custom
         assert p.knowledge == plans.DOMAIN_KNOWLEDGE[domain] and p.competencies == []
         assert p.topics[0].startswith("Warm introduction") and p.topics[-1].startswith("Closing")
+        assert p.topic_ids == []
     assert build_plan("dsa").label == "Data Structures & Algorithms"
     # A stray rubric never turns a practice track into a company interview.
     assert not build_plan("ai_ml", RUBRIC).custom
@@ -160,3 +161,36 @@ def test_a_practice_track_takes_the_backends_preset_competencies():
     assert p.custom is False and [c["name"] for c in p.competencies] == ["Problem solving", "Data structures"]
     assert p.topics == plans.QUESTION_TOPICS["dsa"]                       # same questions as before
     assert build_plan("dsa").competencies == []                           # no preset: unchanged
+
+
+# ─── personalized practice (brief + seed) ────────────────────────────────────
+
+def test_seed_produces_varied_topics_from_the_bank():
+    brief = {"seed": "user1:ai_ml:0", "used_topic_ids": [], "resume_summary": None}
+    p = build_plan("ai_ml", brief=brief)
+    assert not p.custom
+    assert p.topics[0].startswith("Warm introduction")
+    assert p.topics[-1].startswith("Closing")
+    assert len(p.topic_ids) == 4
+    assert len(p.topics) == 6  # intro + 4 topics + closing
+
+
+def test_different_seeds_give_different_topic_ids():
+    b1 = {"seed": "user1:ai_ml:0", "used_topic_ids": [], "resume_summary": None}
+    b2 = {"seed": "user1:ai_ml:1", "used_topic_ids": [], "resume_summary": None}
+    p1 = build_plan("ai_ml", brief=b1)
+    p2 = build_plan("ai_ml", brief=b2)
+    assert p1.topic_ids != p2.topic_ids
+
+
+def test_resume_summary_is_stored_on_the_plan():
+    brief = {"seed": "s", "used_topic_ids": [], "resume_summary": "Python dev with 2 years experience"}
+    p = build_plan("web_dev", brief=brief)
+    assert p.resume_summary == "Python dev with 2 years experience"
+
+
+def test_company_plan_ignores_brief():
+    brief = {"seed": "s", "used_topic_ids": [], "resume_summary": "Should not appear"}
+    p = build_plan("custom", RUBRIC, "BE", "Acme", brief=brief)
+    assert p.custom and p.resume_summary == ""
+    assert p.topic_ids == []

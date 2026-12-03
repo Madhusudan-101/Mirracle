@@ -118,6 +118,7 @@ class AiInterviewReportIn(BaseModel):
     grader_spread: Optional[float] = Field(default=None, ge=0, le=100)
     grader_runs: Optional[int] = Field(default=None, ge=1, le=10)
     low_grader_agreement: bool = False
+    topic_ids: List[str] = Field(default_factory=list, max_length=20)
 
 
 def _queue_rescore(background_tasks: BackgroundTasks, invite_id: str) -> None:
@@ -177,6 +178,8 @@ def ingest_ai_interview_report(
         # A company interview belongs to the hiring team: the candidate does not see its report.
         "candidate_visible": not sess[0].get("invite_id"),
     }
+    if body.topic_ids:
+        row["topic_ids"] = body.topic_ids
     # Grading audit fields (db/ai_interview_grading_migration.sql).
     grading = {
         "score_evidence": {k: str(v)[:600] for k, v in body.score_evidence.items()

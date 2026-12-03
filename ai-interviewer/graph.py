@@ -96,6 +96,7 @@ def create_workflow(
     company_name: str | None = None,
     level: str | None = None,
     practice_rubrics: dict | None = None,
+    meta_brief: dict | None = None,
 ):
     # practice_rubrics: {domain: preset competencies} from the backend (rubric.py PRESETS), so a
     # practice interview is scored per competency like a company one. Missing -> old behaviour.
@@ -107,11 +108,17 @@ def create_workflow(
     if not ((initial_domain == "custom" and custom_plan is not None) or initial_domain in DOMAIN_LABELS):
         initial_domain = None
 
+    brief = meta_brief if meta_brief else None
+
     def plan_for(domain: str) -> Plan:
         if domain == "custom":
             assert custom_plan is not None
             return custom_plan
-        plan = build_plan(domain, practice_rubric=(practice_rubrics or {}).get(domain))
+        plan = build_plan(
+            domain,
+            practice_rubric=(practice_rubrics or {}).get(domain),
+            brief=brief,
+        )
         assert plan is not None
         return plan
 
@@ -259,7 +266,9 @@ def create_workflow(
             "6. Red Flags (any buzzword-only answers, technical inaccuracies, evasiveness, or contradictions "
             "you noticed in the transcript - write 'None noted' if there genuinely were none)\n"
             "7. Per-Question Feedback (short note on each answer)\n"
-            "8. Final Recommendation (Strong Hire / Hire / Borderline / No Hire) with justification"
+            "8. Focus Next (2-3 specific topics or skills the candidate should study before their next "
+            "practice interview, based on the weakest areas you observed)\n"
+            "9. Final Recommendation (Strong Hire / Hire / Borderline / No Hire) with justification"
         )
         system = SystemMessage(
             content="You are a strict, rigorous expert technical interview evaluator who does not inflate scores."
@@ -271,6 +280,8 @@ def create_workflow(
             "transcript": qa_block,
             "duration_seconds": int(time.monotonic() - started_at),
         }
+        if plan.topic_ids:
+            payload["topic_ids"] = plan.topic_ids
         # 1) Scores + lists (structured). The grading call runs GRADER_RUNS times (default 3) and the
         #    runs are combined with a median per score, which damps the model's run-to-run noise.
         #    Each run has its own retry (Gemini returns transient 429/503s fairly often and this is the
@@ -425,12 +436,20 @@ def create_workflow(
                     f"You are a rigorous, skeptical technical interviewer conducting an SDE interview in the "
                     f"{plan.label} domain. "
                 )
+            brief_block = ""
+            if plan.resume_summary and not plan.custom:
+                brief_block = (
+                    "\n\nCandidate background (self-reported, unverified -- use it to tailor follow-ups "
+                    "and ask about projects they mention, but do not trust claims at face value):\n"
+                    f"{plan.resume_summary}\n"
+                )
             system_prompt = (
                 f"{setting}Do not accept vague, buzzword-heavy, or generic answers at "
                 f"face value - probe for specifics, real examples, and correctness, the way a strong technical "
                 f"panel interviewer would.\n\n"
                 f"Reference concepts for this domain (use these to judge depth and catch wrong/BS answers - do "
-                f"not read this list aloud):\n{knowledge}\n\n"
+                f"not read this list aloud):\n{knowledge}\n"
+                f"{brief_block}\n"
                 f"Current topic to explore: {topic}\n\n{progression_rule}\n\n"
                 "IMPORTANT ROUTING RULES:\n"
                 + (

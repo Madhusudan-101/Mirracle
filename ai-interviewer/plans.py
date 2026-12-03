@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional
 
 from domains import DOMAIN_LABELS
+from topics import TOPICS_PER_SESSION, select_topics
 
 MAX_COMPETENCIES = 8
 MAX_QUESTIONS = 3
@@ -168,6 +169,8 @@ class Plan:
     competencies: List[Dict[str, Any]] = field(default_factory=list)
     # topics[i] assesses competencies[topic_competency[i]]; None for the intro and the closing.
     topic_competency: List[Optional[int]] = field(default_factory=list)
+    topic_ids: List[str] = field(default_factory=list)
+    resume_summary: str = ""
 
 
 def _custom_topics(competencies: List[Dict[str, Any]], role: str, company: str) -> List[str]:
@@ -198,13 +201,19 @@ def build_plan(
     company_name: str = "",
     level: str = "",
     practice_rubric: Any = None,
+    brief: Optional[Dict[str, Any]] = None,
+    seed: Optional[str] = None,
 ) -> Optional[Plan]:
     """The interview plan for a built-in track, or for a company rubric when one is given.
     Returns None when neither applies (e.g. no domain chosen yet).
 
     practice_rubric: the backend's preset competencies for a practice track (rubric.py
     PRESETS). With it, a practice interview is graded per competency and its overall is the
-    same weighted average as a company interview. Without it (no preset) nothing changes."""
+    same weighted average as a company interview. Without it (no preset) nothing changes.
+
+    brief: candidate background from the backend (resume_summary, used_topic_ids, seed).
+    seed: deterministic seed for topic selection (overrides brief["seed"] if both given).
+    """
     competencies = coerce_rubric(rubric)
     if domain == "custom" or (domain is None and competencies):
         if not competencies:
@@ -225,11 +234,31 @@ def build_plan(
             topic_competency=[None] + list(range(len(competencies))) + [None],
         )
     if domain in DOMAIN_LABELS:
+        effective_seed = seed or (brief or {}).get("seed") or ""
+        used_ids = (brief or {}).get("used_topic_ids") or []
+        if effective_seed:
+            selected = select_topics(domain, effective_seed, used_ids)
+            topic_texts = [
+                f"{t.text.rstrip('.')} - ask your own original, natural-sounding question about it, "
+                "and push for specifics."
+                for t in selected
+            ]
+            topic_ids = [t.id for t in selected]
+        else:
+            topic_texts = QUESTION_TOPICS[domain][1:-1]
+            topic_ids = []
+
+        intro = QUESTION_TOPICS[domain][0]
+        closing = QUESTION_TOPICS[domain][-1]
+        all_topics = [intro] + topic_texts + [closing]
+
         return Plan(
             label=DOMAIN_LABELS[domain],
-            topics=QUESTION_TOPICS[domain],
+            topics=all_topics,
             knowledge=DOMAIN_KNOWLEDGE[domain],
             competencies=coerce_rubric(practice_rubric) if practice_rubric else [],
+            topic_ids=topic_ids,
+            resume_summary=(brief or {}).get("resume_summary") or "",
         )
     return None
 

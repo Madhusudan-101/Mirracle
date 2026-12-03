@@ -75,6 +75,7 @@ async def entrypoint(ctx: agents.JobContext):
         company_name=str(meta.get("company_name") or ""),
         level=str(meta.get("level") or ""),
         practice_rubrics=meta.get("practice_rubrics") if isinstance(meta.get("practice_rubrics"), dict) else None,
+        meta_brief=meta.get("brief") if isinstance(meta.get("brief"), dict) else None,
     )
 
     # 2) Wrap it as an LLM for LiveKit via the LangChain plugin

@@ -39,6 +39,7 @@ from ...deps import db_client, require_candidate_role
 from ...services.ai_interview.invites import effective_status, parse_ts
 from ...services.ai_interview.people import company_owner_email
 from ...services.ai_interview.rubric import PRESETS
+from ...services.candidate.candidate_brief import build_candidate_brief
 from ...services.notifications import ai_interview_emails
 
 logger = logging.getLogger(__name__)
@@ -523,6 +524,11 @@ async def start_session(
         # Practice is graded per competency with the track's preset rubric, the same weighted
         # method as a company interview. The questions themselves do not change.
         metadata["practice_rubrics"] = {domain: PRESETS[domain]["competencies"]}
+    if template is None and domain in DOMAIN_LABELS:
+        try:
+            metadata["brief"] = build_candidate_brief(user_id, domain)
+        except Exception:
+            logger.debug("Could not build candidate brief", exc_info=True)
 
     try:
         from livekit import api  # imported lazily so the app boots without the package
