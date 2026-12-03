@@ -9,7 +9,7 @@ import { MeetingRoom } from "@/components/candidate/ai-interview/MeetingRoom";
 import { DeviceCheck } from "@/components/candidate/ai-interview/DeviceCheck";
 import { useIntegrityMonitor } from "@/components/candidate/ai-interview/useIntegrityMonitor";
 import { parseIntegrityNotice } from "@/components/candidate/ai-interview/useInterviewRoom";
-import { IntegrityBlock } from "@/components/candidate/ai-interview/ReportView";
+import { IntegrityBlock, ReportView } from "@/components/candidate/ai-interview/ReportView";
 import { WaitingRoom } from "@/components/candidate/ai-interview/WaitingRoom";
 
 const requestMock = vi.hoisted(() => vi.fn());
@@ -691,5 +691,55 @@ describe("MeetingRoom", () => {
     await user.click(screen.getByRole("button", { name: /end interview/i }));
     await user.click(await screen.findByRole("button", { name: "End interview", hidden: false }));
     expect(room.end).toHaveBeenCalledOnce();
+  });
+});
+
+
+describe("practice report transcript", () => {
+  const REPORT = {
+    id: "r",
+    room_id: "ai-room9",
+    domain: "dsa",
+    partial: false,
+    overall_score: 80,
+    technical_score: 80,
+    communication_score: 80,
+    strengths: [],
+    weaknesses: [],
+    red_flags: [],
+    per_question: [
+      { question: "Q1", feedback: "Good.", score: 8, evidence: "I used a hash map" },
+      { question: "Q2", feedback: "Not assessed.", score: null, evidence_unverified: true },
+    ],
+    final_recommendation: "Hire",
+    duration_seconds: 60,
+    created_at: "2026-12-01T00:00:00Z",
+    report_markdown: null,
+    has_transcript: true,
+    transcript_source: "verbatim",
+  } as unknown as AiInterviewReportDetail;
+
+  beforeEach(() => requestMock.mockReset());
+
+  it("shows verified quotes, hides removed scores, and loads the transcript only when opened", async () => {
+    requestMock.mockResolvedValue({
+      transcript_source: "verbatim",
+      legacy_transcript: null,
+      turns: [{ turn_index: 0, speaker: "candidate", text: "I used a hash map.", spoken_at: null }],
+    });
+    render(<ReportView report={REPORT} />);
+    expect(screen.getByText(/“I used a hash map”/)).toBeTruthy();
+    expect(screen.getByText("8/10")).toBeTruthy();
+    expect(screen.getByText(/Score removed/)).toBeTruthy();
+    expect(requestMock).not.toHaveBeenCalled();
+    await userEvent.setup().click(screen.getByText("View full transcript"));
+    await screen.findByText("I used a hash map.");
+    expect(requestMock).toHaveBeenCalledOnce();
+    expect(String(requestMock.mock.calls[0][0])).toContain("/reports/ai-room9/turns");
+  });
+
+  it("has no transcript section when none was stored", () => {
+    render(<ReportView report={{ ...REPORT, has_transcript: false }} />);
+    expect(screen.queryByText("View full transcript")).toBeNull();
   });
 });

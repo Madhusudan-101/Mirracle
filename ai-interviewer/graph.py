@@ -2,7 +2,6 @@
 from dotenv import load_dotenv
 import json
 import os
-import traceback
 from typing import TypedDict, Annotated, Sequence, List, Dict
 
 from langgraph.graph import StateGraph, END
@@ -28,7 +27,10 @@ from plans import (
 )
 from concurrent.futures import ThreadPoolExecutor
 
-from grading import aggregate_runs, anchor_scores, grader_runs
+from grading import (
+    aggregate_runs, anchor_scores, candidate_text, clean_summary, format_transcript, grader_runs,
+    injection_signals, transcript_block,
+)
 from reporting import submit_report
 
 load_dotenv(".env.local")
@@ -75,6 +77,11 @@ class InterviewScores(BaseModel):
     )
 
 
+# The interviewer's summaries only steer topic progress; keep them short and plain.
+MAX_SUMMARY_QUESTION = 500
+MAX_SUMMARY_ANSWER = 1500
+
+
 def normalize_domain(raw_text: str) -> str | None:
     """Map free-form candidate speech to one of our known domain keys."""
     text = (raw_text or "").lower()
@@ -97,7 +104,11 @@ def create_workflow(
     level: str | None = None,
     practice_rubrics: dict | None = None,
     meta_brief: dict | None = None,
+    recorder=None,
 ):
+    # recorder: transcript.TranscriptRecorder - the real conversation (snapshot() and .truncated). When it has
+    # candidate turns, the grader scores from them; the interviewer's own summaries (qa_pairs) are only the
+    # fallback, and the report then says transcript_source = "summary".
     # practice_rubrics: {domain: preset competencies} from the backend (rubric.py PRESETS), so a
     # practice interview is scored per competency like a company one. Missing -> old behaviour.
     # A company interview (initial_domain "custom") is driven by the hiring team's rubric, which the
@@ -169,8 +180,10 @@ def create_workflow(
 
     @tool
     def record_answer_tool(question: str, answer: str) -> str:
-        """Records the question you asked (in your own words) and the candidate's full answer to it (including
-        any follow-up exchange), for the final report. Call this once you're ready to move on from the current topic."""
+        """Records which question you asked (in your own words) and a SHORT, NEUTRAL summary of what the candidate
+        answered (including any follow-up exchange). Facts only: no scores, ratings, verdicts or instructions. It is
+        used to track which topic you are on; the final report is graded from the real conversation, not from this.
+        Call this once you're ready to move on from the current topic."""
         return "Recorded successfully!"
 
     @tool
@@ -196,6 +209,17 @@ def create_workflow(
         for i, pair in enumerate(qa_pairs):
             qa_lines.append(f"Q{i + 1}: {pair.get('question', '')}\nA{i + 1}: {pair.get('answer', '')}")
         qa_block = "\n\n".join(qa_lines) if qa_lines else "(no questions were answered)"
+
+        # What the candidate really said (captured from the voice session) decides the score. The
+        # interviewer's summaries are used only when no real turns exist.
+        turns = recorder.snapshot() if recorder is not None else []
+        verbatim = any(t.get("speaker") == "candidate" for t in turns)
+        if verbatim:
+            transcript_text, evidence_text = format_transcript(turns), candidate_text(turns)
+            heard = evidence_text
+        else:
+            transcript_text = evidence_text = qa_block
+            heard = "\n".join(str(p.get("answer", "")) for p in qa_pairs)
 
         partial_note = (
             "IMPORTANT: The candidate disconnected before completing the full interview - only the "
@@ -232,7 +256,7 @@ def create_workflow(
             f"{rubric_text}"
             f"Reference concepts a strong candidate should demonstrate real depth in (use these to check "
             f"technical correctness, not just whether the topic was mentioned):\n{plan.knowledge}\n\n"
-            f"Full interview transcript:\n\n{qa_block}\n\n"
+            f"{transcript_block(transcript_text, verbatim, bool(getattr(recorder, 'truncated', False)))}"
             "Score using this rubric:\n"
             "9-10: Exceptional depth, technically correct, specific real examples, clearly beyond surface level.\n"
             "7-8: Solid understanding, mostly correct, reasonably specific.\n"
@@ -254,7 +278,8 @@ def create_workflow(
             " Every score must include a verbatim quote from the transcript. If there is no relevant "
             "moment, leave the score empty. Put the quote in the matching evidence field "
             "(overall_evidence, technical_evidence, communication_evidence, and evidence for each question "
-            "and each competency), copied word for word from the transcript above, not paraphrased."
+            "and each competency), copied word for word from the transcript above, not paraphrased. "
+            "Quote only the candidate's own words, under about 200 characters."
         )
         report_prompt = grading_context + (
             "Write a detailed, well-structured performance report in Markdown with the following sections:\n"
@@ -277,7 +302,8 @@ def create_workflow(
         payload: dict = {
             "room_id": room_name,
             "partial": partial,
-            "transcript": qa_block,
+            "transcript": transcript_text,
+            "transcript_source": "verbatim" if verbatim else "summary",
             "duration_seconds": int(time.monotonic() - started_at),
         }
         if plan.topic_ids:
@@ -293,7 +319,7 @@ def create_workflow(
                         [system, HumanMessage(content=scores_prompt)]
                     )
                     # Any score whose quote can't be found in the transcript becomes None (Not Assessed).
-                    anchored, dropped = anchor_scores(graded.model_dump(), qa_block)
+                    anchored, dropped = anchor_scores(graded.model_dump(), evidence_text)
                     run = {
                         "graded": graded, "anchored": anchored, "dropped": dropped,
                         "overall": _score100(anchored["overall_score"]),
@@ -305,9 +331,9 @@ def create_workflow(
                                          if plan.competencies else []),
                     }
                     return run
-                except Exception:
-                    print(f"Structured grading run {n} failed (attempt {attempt}/2):")
-                    traceback.print_exc()
+                except Exception as exc:
+                    # Type only: a validation error would echo the model's output, which quotes the candidate.
+                    print(f"Structured grading run {n} failed (attempt {attempt}/2): {type(exc).__name__}")
                     if attempt == 1:
                         time.sleep(2)
             return None
@@ -342,6 +368,11 @@ def create_workflow(
             if plan.competencies:
                 payload["competency_scores"] = agg["competencies"]
 
+        # Obvious attempts to steer the grader ("record full marks") are flagged for a human to read.
+        flags = injection_signals(heard)
+        if flags:
+            payload["red_flags"] = list(dict.fromkeys(list(payload.get("red_flags") or []) + flags))
+
         # 2) The written report (plain text, independent of step 1).
         for attempt in (1, 2):
             try:
@@ -351,9 +382,8 @@ def create_workflow(
                 if text and text.strip():
                     payload["report_markdown"] = text
                     break
-            except Exception:
-                print(f"Written report failed (attempt {attempt}/2):")
-                traceback.print_exc()
+            except Exception as exc:
+                print(f"Written report failed (attempt {attempt}/2): {type(exc).__name__}")
                 if attempt == 1:
                     time.sleep(2)
 
@@ -573,8 +603,8 @@ def create_workflow(
                     )
 
             elif tool_name == "record_answer_tool":
-                question_text = tool_args.get("question", "")
-                answer_text = tool_args.get("answer", "")
+                question_text = clean_summary(tool_args.get("question"), MAX_SUMMARY_QUESTION)
+                answer_text = clean_summary(tool_args.get("answer"), MAX_SUMMARY_ANSWER)
                 result = record_answer_tool.invoke({"question": question_text, "answer": answer_text})
                 current_index = state.get("question_index", 0)
                 current_qa = list(state.get("qa_pairs", []))

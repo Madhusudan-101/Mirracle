@@ -178,7 +178,7 @@ describe("AI Interview tab: company interviews beside practice", () => {
       duration_seconds: 60,
       created_at: new Date().toISOString(),
       report_markdown: null,
-      transcript: null,
+      has_transcript: false,
     });
     const { rerender } = render(<AiInterviewTab />);
     await screen.findByRole("radiogroup", { name: /interview track/i });

@@ -17,11 +17,11 @@ import hmac
 import logging
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Header, HTTPException
 from postgrest.exceptions import APIError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ...crud import get_company_names, get_profiles_basic
 from ...deps import db_client
@@ -69,7 +69,8 @@ def _notify_finished(inv: dict, *, partial: bool) -> None:
 
 # PostgREST codes for "that column does not exist" (a migration that wasn't run yet).
 _MISSING_COLUMN_CODES = {"PGRST204", "42703"}
-_GRADING_COLUMNS = ("score_evidence", "not_assessed", "grader_spread", "grader_runs", "low_grader_agreement")
+_GRADING_COLUMNS = ("score_evidence", "not_assessed", "grader_spread", "grader_runs", "low_grader_agreement",
+                    "transcript_source")
 
 
 def _upsert_report(row: dict):
@@ -92,6 +93,9 @@ class CompetencyScoreIn(BaseModel):
     score: Optional[float] = None  # 0-100
     weight: Optional[float] = None
     evidence: str = Field(default="", max_length=2000)
+    # True when the grader gave a score but its quote could not be found in what the candidate said:
+    # the score was dropped and so was the quote (ai-interviewer/grading.py).
+    evidence_unverified: bool = False
 
 
 class AiInterviewReportIn(BaseModel):
@@ -107,6 +111,9 @@ class AiInterviewReportIn(BaseModel):
     final_recommendation: Optional[str] = None
     report_markdown: Optional[str] = None
     transcript: Optional[str] = None
+    # 'verbatim': graded from the real turns (POST /internal/ai-interview-turns). 'summary': only the
+    # interviewer's own notes were available, so the report is not word for word.
+    transcript_source: Optional[Literal["verbatim", "summary"]] = None
     duration_seconds: Optional[int] = None
     competency_scores: List[CompetencyScoreIn] = Field(default_factory=list, max_length=8)
     # Evidence anchoring (ai-interviewer/grading.py): the transcript quote behind each of the
@@ -172,7 +179,8 @@ def ingest_ai_interview_report(
         "transcript": body.transcript,
         "duration_seconds": body.duration_seconds,
         "competency_scores": [
-            {"name": c.name, "score": _score(c.score), "weight": c.weight, "evidence": c.evidence}
+            {"name": c.name, "score": _score(c.score), "weight": c.weight, "evidence": c.evidence,
+             **({"evidence_unverified": True} if c.evidence_unverified else {})}
             for c in body.competency_scores
         ],
         # A company interview belongs to the hiring team: the candidate does not see its report.
@@ -188,14 +196,16 @@ def ingest_ai_interview_report(
         "grader_spread": body.grader_spread,
         "grader_runs": body.grader_runs,
         "low_grader_agreement": body.low_grader_agreement,
+        "transcript_source": body.transcript_source,
     }
 
     try:
         # room_id is unique, so the agent retrying the webhook updates in place.
         res = _upsert_report({**row, **grading})
     except Exception as e:
-        logger.exception("ai_interview_reports upsert failed")
-        raise HTTPException(status_code=500, detail=f"Insert failed: {e}")
+        # Not the exception text: a database error can quote the failing row, which holds the transcript.
+        logger.error("ai_interview_reports upsert failed (%s, code=%s)", type(e).__name__, getattr(e, "code", None))
+        raise HTTPException(status_code=500, detail="Insert failed")
 
     # Best effort: the report row above is what matters.
     try:
@@ -224,6 +234,82 @@ def ingest_ai_interview_report(
             _queue_rescore(background_tasks, invite_id)
 
     return {"ok": True, "id": (res.data or [{}])[0].get("id")}
+
+
+# ── the real conversation, one row per turn ─────────────────────────
+# The agent records what was actually said (its own captured session events; an LLM never writes here)
+# and sends it in small batches. The report is graded from these turns, not from the interviewer's summaries.
+MAX_TURNS_PER_INTERVIEW = 300
+MAX_TURN_CHARS = 4000
+MAX_TURNS_PER_REQUEST = 50
+_MISSING_TABLE_CODES = {"PGRST205", "42P01"}
+
+
+class TurnIn(BaseModel):
+    turn_index: int = Field(ge=0, lt=MAX_TURNS_PER_INTERVIEW)
+    speaker: Literal["candidate", "interviewer"]
+    text: str = Field(max_length=MAX_TURN_CHARS)
+    spoken_at: datetime
+
+    @field_validator("text")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("text must not be empty")
+        return v
+
+
+class TurnsIn(BaseModel):
+    room_id: str = Field(min_length=1, max_length=64)
+    turns: List[TurnIn] = Field(min_length=1, max_length=MAX_TURNS_PER_REQUEST)
+
+
+@router.post("/ai-interview-turns", status_code=201)
+def ingest_ai_interview_turns(
+    body: TurnsIn,
+    authorization: Optional[str] = Header(None),
+) -> dict:
+    """Store a batch of conversation turns. Idempotent: (room_id, turn_index) is unique and the batch is
+    upserted, so the agent resending after a timeout changes nothing. Refused unless the candidate gave
+    audio consent when starting. The student is taken from the session row, never from the payload.
+    Nothing here logs what was said."""
+    _verify_secret(authorization)
+
+    sess = (
+        db_client.table("ai_voice_interview_sessions")
+        .select("student_id, audio_consent")
+        .eq("room_id", body.room_id)
+        .limit(1)
+        .execute()
+    ).data
+    if not sess:
+        raise HTTPException(status_code=404, detail="Unknown interview session")
+    if not sess[0].get("audio_consent"):
+        raise HTTPException(status_code=403, detail="Candidate did not consent to audio transcription")
+
+    # One row per index even if a batch repeats one (the last copy wins), as the upsert requires.
+    latest = {t.turn_index: t for t in body.turns}
+    rows = [
+        {
+            "room_id": body.room_id,
+            "student_id": sess[0]["student_id"],
+            "turn_index": t.turn_index,
+            "speaker": t.speaker,
+            "text": t.text,
+            "spoken_at": t.spoken_at.isoformat(),
+        }
+        for t in sorted(latest.values(), key=lambda t: t.turn_index)
+    ]
+    try:
+        db_client.table("ai_voice_interview_turns").upsert(rows, on_conflict="room_id,turn_index").execute()
+    except Exception as e:  # noqa: BLE001
+        code = getattr(e, "code", None)
+        logger.error("ai_interview_turns upsert failed (%s, code=%s)", type(e).__name__, code)
+        if code in _MISSING_TABLE_CODES:
+            raise HTTPException(status_code=503, detail="Run db/ai_interview_turns_migration.sql")
+        raise HTTPException(status_code=500, detail="Could not store turns")
+    return {"accepted": len(rows)}
 
 
 class VideoEventIn(BaseModel):

@@ -50,6 +50,7 @@ from ...services.ai_interview.rubric import (
     with_percentages,
 )
 from ...services.ai_interview import rubric_draft
+from ...services.ai_interview.transcript import load_transcript
 from ...services.llm_quota import DRAFTS, charge_llm_call
 from ...services.ai_interview.invites import effective_status, parse_ts as _parse
 from ...services.notifications import ai_interview_emails
@@ -610,7 +611,8 @@ def _integrity_events(room_ids: List[str]) -> Dict[str, List[dict]]:
 
 def _competencies(report: Optional[dict]) -> List[dict]:
     return [
-        {"name": c.get("name"), "score": c.get("score"), "weight": c.get("weight"), "evidence": c.get("evidence", "")}
+        {"name": c.get("name"), "score": c.get("score"), "weight": c.get("weight"), "evidence": c.get("evidence", ""),
+         "evidence_unverified": bool(c.get("evidence_unverified"))}
         for c in ((report or {}).get("competency_scores") or [])
     ]
 
@@ -714,7 +716,11 @@ def result_detail(
             "per_question": report.get("per_question") or [],
             "recommendation": report.get("final_recommendation"),
             "report_markdown": report.get("report_markdown"),
-            "transcript": report.get("transcript"),
+            # The transcript is loaded on demand (GET .../results/{invite_id}/turns), not sent with the report.
+            "has_transcript": bool(report.get("transcript")),
+            "transcript_source": report.get("transcript_source"),
+            "score_evidence": report.get("score_evidence") or {},
+            "not_assessed": report.get("not_assessed") or [],
             "duration_seconds": report.get("duration_seconds"),
             # How trustworthy the scores are (all optional: older reports have none of this).
             "grading": {
@@ -738,6 +744,20 @@ def result_detail(
         "previous_attempts": _previous_attempts(inv),
         "accommodation": {"request": inv.get("accommodation_request"), "at": inv.get("accommodation_at")},
     }
+
+
+@router.get("/{template_id}/results/{invite_id}/turns")
+def result_turns(
+    template_id: str, invite_id: str, current_user: dict = Depends(require_company_role),
+) -> Dict[str, Any]:
+    """The word-for-word conversation for one candidate, loaded only when the hiring team opens it.
+    Only for an interview on one of this company's own templates (anything else is a 404)."""
+    _, template = _template(template_id, current_user)
+    inv = _invite(template, invite_id)
+    room = inv.get("room_id")
+    if inv["status"] not in ("started", "completed") or not room:
+        raise HTTPException(status_code=404, detail="This candidate has not taken the interview.")
+    return load_transcript(room, _report_for(room))
 
 
 @router.put("/{template_id}/results/{invite_id}/decision")

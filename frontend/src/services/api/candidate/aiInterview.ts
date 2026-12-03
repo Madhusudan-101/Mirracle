@@ -7,6 +7,7 @@ import type {
   AiInterviewReportDetail,
   AiInterviewSession,
   IntegrityEvent,
+  TranscriptPayload,
 } from "@/types/candidate/aiInterview";
 
 export const aiInterviewService = {
@@ -79,6 +80,14 @@ export const aiInterviewService = {
 
   listReports(): Promise<AiInterviewReport[]> {
     return request<AiInterviewReport[]>("/candidate/ai-interview/reports");
+  },
+
+  /** The word-for-word conversation behind one of my practice reports (loaded when I open it). */
+  getReportTurns(roomId: string, signal?: AbortSignal): Promise<TranscriptPayload> {
+    return request<TranscriptPayload>(
+      `/candidate/ai-interview/reports/${encodeURIComponent(roomId)}/turns`,
+      { signal },
+    );
   },
 
   /** 404 (ApiClientError.status === 404) until the agent has posted the report. */

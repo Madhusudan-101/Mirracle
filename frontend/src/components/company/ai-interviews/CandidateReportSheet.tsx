@@ -16,6 +16,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
 import { IntegritySection } from "@/components/candidate/ai-interview/ReportView";
+import { TranscriptDetails } from "@/components/candidate/ai-interview/TranscriptDetails";
 import { companyAiInterviewService } from "@/services/api/company/aiInterviews";
 import type { Decision, IntegrityReview, ResultDetail } from "@/types/company/aiInterview";
 import { DECISION_LABEL, INVITE_STATUS_LABEL, defaultDecisionMessage, mmss } from "./rubric";
@@ -336,6 +337,11 @@ export function CandidateReportSheet({
                           {c.evidence && (
                             <p className="mt-1 text-sm text-muted-foreground">{c.evidence}</p>
                           )}
+                          {c.evidence_unverified && (
+                            <p className="mt-1 text-xs text-amber-600">
+                              Score removed: the quote behind it was not found in what the candidate said.
+                            </p>
+                          )}
                         </li>
                       );
                     })}
@@ -380,19 +386,41 @@ export function CandidateReportSheet({
                         {q.score !== null && <Badge variant="secondary">{q.score}/10</Badge>}
                       </div>
                       <p className="mt-1 text-muted-foreground">{q.feedback}</p>
+                      {q.evidence && (
+                        <p className="mt-1 text-xs italic text-muted-foreground">“{q.evidence}”</p>
+                      )}
+                      {q.evidence_unverified && (
+                        <p className="mt-1 text-xs text-amber-600">
+                          Score removed: the quote behind it was not found in what the candidate said.
+                        </p>
+                      )}
                     </div>
                   ))}
                 </div>
               </section>
             )}
 
-            {data.report?.transcript && (
-              <details className="text-sm">
-                <summary className="cursor-pointer font-medium">Transcript</summary>
-                <pre className="mt-2 whitespace-pre-wrap font-sans text-muted-foreground">
-                  {data.report.transcript}
-                </pre>
-              </details>
+            {data.report && Object.keys(data.report.score_evidence ?? {}).length > 0 && (
+              <section className="space-y-1 text-sm">
+                <h3 className="text-sm font-semibold">What the candidate said, behind the scores</h3>
+                {Object.entries(data.report.score_evidence).map(([k, quote]) => (
+                  <p key={k} className="text-muted-foreground">
+                    <span className="font-medium capitalize text-foreground">{k}:</span> “{quote}”
+                  </p>
+                ))}
+              </section>
+            )}
+            {data.report && (data.report.not_assessed ?? []).length > 0 && (
+              <p className="text-xs text-muted-foreground">
+                Not assessed (no verifiable quote): {data.report.not_assessed.join(", ")}.
+              </p>
+            )}
+
+            {data.report?.has_transcript && (
+              <TranscriptDetails
+                source={data.report.transcript_source}
+                load={() => companyAiInterviewService.resultTurns(templateId, data.candidate.id)}
+              />
             )}
             {data.report?.report_markdown && (
               <details className="text-sm">

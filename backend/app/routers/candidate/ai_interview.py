@@ -28,7 +28,7 @@ import os
 import re
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field, model_validator
@@ -39,6 +39,7 @@ from ...deps import db_client, require_candidate_role
 from ...services.ai_interview.invites import effective_status, parse_ts
 from ...services.ai_interview.people import company_owner_email
 from ...services.ai_interview.rubric import PRESETS
+from ...services.ai_interview.transcript import load_transcript
 from ...services.candidate.candidate_brief import build_candidate_brief
 from ...services.notifications import ai_interview_emails
 
@@ -59,7 +60,7 @@ REPORTS_LIMIT = 50
 
 # Bump when the rules shown on the briefing screen change materially. Candidates
 # must accept the current version to start; the version is stored with the session.
-CONSENT_VERSION = "2026-10-av-v3"
+CONSENT_VERSION = "2026-12-av-v4"
 
 # Signals the browser may report. "tab_hidden" and "window_blur" both mean the
 # candidate left the interview page; camera_* and mic_* track the mandatory
@@ -194,7 +195,13 @@ class AiInterviewReportOut(BaseModel):
 
 class AiInterviewReportDetailOut(AiInterviewReportOut):
     report_markdown: Optional[str] = None
-    transcript: Optional[str] = None
+    # The transcript itself is not sent with the report: it is loaded on demand from
+    # GET /reports/{room_id}/turns. These say whether there is one and how trustworthy it is.
+    has_transcript: bool = False
+    transcript_source: Optional[Literal["verbatim", "summary"]] = None
+    # The transcript quote behind each headline score, and the scores dropped for lack of a real quote.
+    score_evidence: Dict[str, str] = Field(default_factory=dict)
+    not_assessed: List[str] = Field(default_factory=list)
     integrity_events: List[IntegrityEventOut] = Field(default_factory=list)
 
 
@@ -846,7 +853,7 @@ def get_my_report(room_id: str, current_user: dict = Depends(require_candidate_r
     try:
         res = (
             db_client.table("ai_voice_interview_reports")
-            .select(_LIST_COLUMNS + ", report_markdown, transcript")
+            .select("*")      # the response model picks the fields; the transcript text is not one of them
             .eq("room_id", room_id)
             .eq("student_id", current_user["id"])
             .eq("candidate_visible", True)
@@ -861,6 +868,9 @@ def get_my_report(room_id: str, current_user: dict = Depends(require_candidate_r
     events = _integrity_by_room([room_id], current_user["id"]).get(room_id, [])
     return {
         **_row_to_out(rows[0]),
+        "has_transcript": bool(rows[0].get("transcript")),
+        "score_evidence": rows[0].get("score_evidence") or {},
+        "not_assessed": rows[0].get("not_assessed") or [],
         "integrity": _summarize_integrity(events),
         "integrity_events": [
             {
@@ -871,3 +881,42 @@ def get_my_report(room_id: str, current_user: dict = Depends(require_candidate_r
             for e in events
         ],
     }
+
+
+class TranscriptTurnOut(BaseModel):
+    turn_index: int
+    speaker: Literal["candidate", "interviewer"]
+    text: str
+    spoken_at: datetime
+
+
+class TranscriptOut(BaseModel):
+    transcript_source: Optional[Literal["verbatim", "summary"]] = None
+    turns: List[TranscriptTurnOut] = Field(default_factory=list)
+    # Reports from before turns were recorded only have the one text (the interviewer's summaries).
+    legacy_transcript: Optional[str] = None
+
+
+@router.get("/reports/{room_id}/turns", response_model=TranscriptOut)
+def get_my_report_turns(room_id: str, current_user: dict = Depends(require_candidate_role)):
+    """The word-for-word conversation behind one of the caller's own practice reports, loaded only
+    when they open it. Same rule as the report itself: 404 for another student's room, and for a
+    company interview (those reports belong to the hiring team)."""
+    if not ROOM_ID_RE.match(room_id):
+        raise HTTPException(status_code=400, detail="Invalid room id")
+    try:
+        res = (
+            db_client.table("ai_voice_interview_reports")
+            .select("*")
+            .eq("room_id", room_id)
+            .eq("student_id", current_user["id"])
+            .eq("candidate_visible", True)
+            .limit(1)
+            .execute()
+        )
+        rows = res.data or []
+        if not rows:
+            raise HTTPException(status_code=404, detail="Report not found")
+        return load_transcript(room_id, rows[0])
+    except APIError as e:
+        raise HTTPException(status_code=500, detail=f"Transcript lookup failed: {e.code}")

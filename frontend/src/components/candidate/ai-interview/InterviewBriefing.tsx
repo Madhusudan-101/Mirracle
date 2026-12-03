@@ -54,6 +54,7 @@ const SUPERVISION = [
 const DATA_NOTES = [
   "You are speaking with an AI interviewer. Scores are generated automatically and can contain errors.",
   "Your voice is transcribed live. The transcript and your scored report are saved to your account.",
+  "A word-for-word transcript of the conversation is stored for review, so your scores can be checked against what was actually said.",
   "Every few seconds, one small frame from your camera is checked by an AI model (Google Gemini) for three things: a face is visible, more than one person is in frame, and the camera is not blocked. Frames are not saved. Only the type of problem and its time are kept.",
   "The camera check does not look at your expression, gaze or appearance, and it does not affect your interview score.",
   "Closing this tab or ending the call finishes the interview. You cannot resume it.",

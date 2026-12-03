@@ -25,6 +25,7 @@ import type {
   TemplateDraft,
   TemplateStatus,
 } from "@/types/company/aiInterview";
+import type { TranscriptPayload } from "@/types/candidate/aiInterview";
 
 const base = "/company/ai-interviews";
 
@@ -65,6 +66,10 @@ export const companyAiInterviewService = {
 
   resultDetail: (id: string, inviteId: string) =>
     request<ResultDetail>(`${base}/${id}/results/${inviteId}`),
+
+  /** The word-for-word conversation for one candidate, loaded only when the team opens it. */
+  resultTurns: (id: string, inviteId: string) =>
+    request<TranscriptPayload>(`${base}/${id}/results/${inviteId}/turns`),
 
   setDecision: (
     id: string,

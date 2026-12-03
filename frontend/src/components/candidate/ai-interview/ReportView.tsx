@@ -2,6 +2,8 @@ import { AlertTriangle, CheckCircle2, ShieldAlert, ShieldCheck, TrendingUp } fro
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { aiInterviewService } from "@/services/api/candidate/aiInterview";
+import { TranscriptDetails } from "./TranscriptDetails";
 import type {
   AiInterviewReport,
   AiInterviewReportDetail,
@@ -189,9 +191,17 @@ export function ReportView({ report }: { report: AiInterviewReport | AiInterview
               <div key={i} className="rounded-lg border p-3 text-sm">
                 <div className="flex items-start justify-between gap-3">
                   <p className="font-medium">{q.question}</p>
-                  <Badge variant="secondary">{q.score}/10</Badge>
+                  {q.score !== null && <Badge variant="secondary">{q.score}/10</Badge>}
                 </div>
                 <p className="mt-1 text-muted-foreground">{q.feedback}</p>
+                {q.evidence && (
+                  <p className="mt-1 text-xs italic text-muted-foreground">“{q.evidence}”</p>
+                )}
+                {q.evidence_unverified && (
+                  <p className="mt-1 text-xs text-amber-600">
+                    Score removed: the quote behind it was not found in what you said.
+                  </p>
+                )}
               </div>
             ))}
           </div>
@@ -203,6 +213,13 @@ export function ReportView({ report }: { report: AiInterviewReport | AiInterview
           <summary className="cursor-pointer font-medium">Full written report</summary>
           <pre className="mt-2 whitespace-pre-wrap font-sans text-muted-foreground">{markdown}</pre>
         </details>
+      )}
+
+      {"has_transcript" in report && report.has_transcript && (
+        <TranscriptDetails
+          source={report.transcript_source}
+          load={() => aiInterviewService.getReportTurns(report.room_id)}
+        />
       )}
 
       <p className="text-xs text-muted-foreground">

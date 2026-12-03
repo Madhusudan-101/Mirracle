@@ -34,6 +34,7 @@ UNIQUE: Dict[str, List[tuple]] = {
     "oa_attempts": [("application_id",)],
     "profiles": [("id",)],
     "ai_interview_invites": [("template_id", "email")],
+    "ai_voice_interview_turns": [("room_id", "turn_index")],
 }
 
 # table -> [(columns, predicate)] : unique only among rows where predicate(row) is true (partial index)

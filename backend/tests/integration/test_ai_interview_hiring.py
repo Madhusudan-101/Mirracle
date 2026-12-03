@@ -487,7 +487,7 @@ def test_candidate_detail_has_the_full_report_consent_record_and_integrity_timel
                offset_seconds=120, source="browser", created_at=iso())
     d = env.client.get(f"{BASE}/{t['id']}/results/{inv_id}", headers=h).json()
     assert d["candidate"]["email"] == "ada@x.dev" and d["candidate"]["status"] == "completed"
-    assert d["report"]["recommendation"] == "Hire" and d["report"]["transcript"] == "Q1 A1"
+    assert d["report"]["recommendation"] == "Hire" and d["report"]["has_transcript"] is True and "transcript" not in d["report"]
     assert d["report"]["strengths"] == ["clear"] and d["report"]["report_markdown"] == "# Report"
     assert d["consent"]["audio"] is True and d["consent"]["video"] is True
     assert d["consent"]["accepted_at"] and d["consent"]["version"] == cand.CONSENT_VERSION

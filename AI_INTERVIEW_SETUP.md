@@ -29,12 +29,13 @@ Work through it top to bottom. Tick each box.
 
 ## 3. Database (Supabase → SQL editor)
 
-Run these four files **in this order**. Each is safe to run again.
+Run these files **in this order**. Each is safe to run again.
 
 1. [ ] `backend/db/ai_voice_interview_migration.sql` practice interviews and reports
 2. [ ] `backend/db/ai_interview_integrity_migration.sql` consent columns and integrity events
 3. [ ] `backend/db/ai_interview_hiring_migration.sql` company interviews, invites, rubric snapshots
 4. [ ] `backend/db/ai_interview_lifecycle_migration.sql` reminders, retakes, accommodations, flag review
+5. [ ] `backend/db/ai_interview_turns_migration.sql` the word-for-word transcript (one row per turn) that scores are graded from. Until it is applied `/internal/ai-interview-turns` answers 503 and reports fall back to `transcript_source = "summary"`.
 
 Notes:
 - They need the existing `profiles`, `companies` (with `owner_id`) and `jobs` tables, which your other migrations already create.

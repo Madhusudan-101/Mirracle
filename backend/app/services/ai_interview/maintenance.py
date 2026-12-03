@@ -4,7 +4,8 @@
   * expiry reminders   an invitation expiring within 24 hours gets one reminder email
   * stuck sessions     a session with no report well after its time limit is closed as incomplete, so the
                        hiring team sees it and can allow a retake instead of waiting forever
-  * retention          optionally blank old transcripts and written reports (scores are kept)
+  * retention          optionally blank old transcripts and written reports, and delete the stored
+                       conversation turns (scores are kept)
 """
 
 from __future__ import annotations
@@ -108,6 +109,15 @@ def redact_old_transcripts(now: datetime, days: int) -> int:
     return n
 
 
+def delete_old_turns(now: datetime, days: int) -> int:
+    """Delete the word-for-word conversation rows older than the retention period. Scores stay."""
+    if days <= 0:
+        return 0
+    cutoff = (now - timedelta(days=days)).isoformat()
+    gone = db_client.table("ai_voice_interview_turns").delete().lt("created_at", cutoff).execute().data or []
+    return len(gone)
+
+
 def run_maintenance(now: Optional[datetime] = None) -> Dict[str, Any]:
     now = now or datetime.now(timezone.utc)
     try:
@@ -119,6 +129,7 @@ def run_maintenance(now: Optional[datetime] = None) -> Dict[str, Any]:
         ("reminders_sent", lambda: send_expiry_reminders(now)),
         ("swept", lambda: sweep_stale_sessions(now)),
         ("redacted", lambda: redact_old_transcripts(now, days)),
+        ("turns_deleted", lambda: delete_old_turns(now, days)),
     ):
         try:  # one failing step must not stop the others
             result[key] = fn()

@@ -104,6 +104,8 @@ export interface CompetencyScore {
   score: number | null;
   weight: number | null;
   evidence: string;
+  /** A score was given but its quote was not found in what the candidate said: dropped. */
+  evidence_unverified?: boolean;
 }
 
 export interface ResultRow extends InviteRow {
@@ -142,10 +144,21 @@ export interface ResultDetail {
     strengths: string[];
     weaknesses: string[];
     red_flags: string[];
-    per_question: { question: string; feedback: string; score: number | null }[];
+    per_question: {
+      question: string;
+      feedback: string;
+      score: number | null;
+      evidence?: string;
+      evidence_unverified?: boolean;
+    }[];
     recommendation: string | null;
     report_markdown: string | null;
-    transcript: string | null;
+    /** The transcript is loaded on demand (resultTurns), not sent with the report. */
+    has_transcript: boolean;
+    transcript_source: "verbatim" | "summary" | null;
+    /** The quote behind each headline score, and the scores dropped for lack of a real quote. */
+    score_evidence: Record<string, string>;
+    not_assessed: string[];
     duration_seconds: number | null;
   };
   integrity: IntegritySummary;

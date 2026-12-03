@@ -17,6 +17,8 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
 from consent import has_audio_consent, has_video_consent
 from reconnect import ReconnectGuard, grace_seconds
+from reporting import submit_turns
+from transcript import TranscriptRecorder
 from graph import create_workflow  # <-- our compiled LangGraph app
 from video_monitor import start_video_check
 
@@ -67,6 +69,11 @@ async def entrypoint(ctx: agents.JobContext):
         max_minutes = 20
     # A company interview carries the hiring team's rubric (frozen by the backend when the candidate
     # started). Practice interviews carry none and use a built-in track.
+    # The real conversation is captured here from the voice session's own events (what the candidate
+    # said and what the interviewer said), not from anything the LLM writes. It is what the report is
+    # graded from, and it is sent to the backend in batches so a crash does not lose it.
+    room_name = ctx.job.room.name
+    recorder = TranscriptRecorder(send=lambda batch: submit_turns(room_name, batch))
     interview_workflow, generate_report = create_workflow(
         room_name=ctx.job.room.name,
         initial_domain=initial_domain,
@@ -76,6 +83,7 @@ async def entrypoint(ctx: agents.JobContext):
         level=str(meta.get("level") or ""),
         practice_rubrics=meta.get("practice_rubrics") if isinstance(meta.get("practice_rubrics"), dict) else None,
         meta_brief=meta.get("brief") if isinstance(meta.get("brief"), dict) else None,
+        recorder=recorder,
     )
 
     # 2) Wrap it as an LLM for LiveKit via the LangChain plugin
@@ -101,6 +109,13 @@ async def entrypoint(ctx: agents.JobContext):
         min_endpointing_delay=0.3,
         max_endpointing_delay=2.5,
     )
+
+    recorder.attach(session)  # before session.start, so the opening turns are caught too
+
+    async def flush_transcript_turns() -> None:
+        await recorder.flush()  # whatever the batches did not already send
+
+    ctx.add_shutdown_callback(flush_transcript_turns)
 
     async def generate_partial_report_on_early_exit() -> None:
         # The graph only generates a report once every topic (including

@@ -26,6 +26,7 @@ const svc = vi.hoisted(() => ({
   revoke: vi.fn(),
   results: vi.fn(),
   resultDetail: vi.fn(),
+  resultTurns: vi.fn(),
   setDecision: vi.fn(),
 }));
 vi.mock("@/services/api/company/aiInterviews", () => ({ companyAiInterviewService: svc }));
@@ -398,7 +399,10 @@ describe("ResultsPanel and candidate report", () => {
       per_question: [{ question: "Design a shortener", feedback: "Good start.", score: 7 }],
       recommendation: "Hire",
       report_markdown: "# Written report",
-      transcript: "Q1 A1",
+      has_transcript: true,
+      transcript_source: "verbatim",
+      score_evidence: { "system design": "I would shard by hash of the id" },
+      not_assessed: ["caching"],
       duration_seconds: 600,
     },
     integrity: { ...integrity, tab_switches: 1, video_flags: 1, total: 2 },
@@ -454,7 +458,75 @@ describe("ResultsPanel and candidate report", () => {
     expect(screen.getByText(/More than one person in view/)).toBeTruthy();
     expect(screen.getByText(/seen by the interviewer/)).toBeTruthy();
     expect(screen.getByText(/allowed audio and camera analysis/i)).toBeTruthy();
-    expect(screen.getByText("Transcript")).toBeTruthy();
+    expect(screen.getByText("View full transcript")).toBeTruthy();
+    expect(screen.getByText(/I would shard by hash of the id/)).toBeTruthy();
+    expect(screen.getByText(/Not assessed \(no verifiable quote\): caching/)).toBeTruthy();
+    // the transcript is not fetched until it is opened
+    expect(svc.resultTurns).not.toHaveBeenCalled();
+  });
+
+  it("loads the full transcript only when it is opened, with who said what", async () => {
+    const user = userEvent.setup();
+    svc.results.mockResolvedValue(RESULTS);
+    svc.resultDetail.mockResolvedValue(DETAIL);
+    svc.resultTurns.mockResolvedValue({
+      transcript_source: "verbatim",
+      legacy_transcript: null,
+      turns: [
+        { turn_index: 0, speaker: "interviewer", text: "Design a shortener.", spoken_at: null },
+        { turn_index: 1, speaker: "candidate", text: "I would shard by hash.", spoken_at: null },
+      ],
+    });
+    wrap(<ResultsPanel templateId="t1" />);
+    await user.click(await screen.findByRole("button", { name: "Ada Lovelace" }));
+    await user.click(await screen.findByText("View full transcript"));
+    await screen.findByText("I would shard by hash.");
+    expect(svc.resultTurns).toHaveBeenCalledWith("t1", "i1");
+    expect(screen.getByText("Interviewer:")).toBeTruthy();
+    expect(screen.getByText("Candidate:")).toBeTruthy();
+  });
+
+  it("says so when a report was graded from the interviewer's notes, and when nothing is stored", async () => {
+    const user = userEvent.setup();
+    svc.results.mockResolvedValue(RESULTS);
+    svc.resultDetail.mockResolvedValue({
+      ...DETAIL,
+      report: { ...DETAIL.report!, transcript_source: "summary" },
+    });
+    svc.resultTurns.mockResolvedValue({ transcript_source: "summary", legacy_transcript: null, turns: [] });
+    wrap(<ResultsPanel templateId="t1" />);
+    await user.click(await screen.findByRole("button", { name: "Ada Lovelace" }));
+    await user.click(await screen.findByText("View full transcript"));
+    await screen.findByText(/no longer stored/i);
+    expect(screen.getByText(/Not word for word/)).toBeTruthy();
+  });
+
+  it("falls back to the old single-text transcript of reports made before turns were stored", async () => {
+    const user = userEvent.setup();
+    svc.results.mockResolvedValue(RESULTS);
+    svc.resultDetail.mockResolvedValue(DETAIL);
+    svc.resultTurns.mockResolvedValue({ transcript_source: null, legacy_transcript: "Q1 A1", turns: [] });
+    wrap(<ResultsPanel templateId="t1" />);
+    await user.click(await screen.findByRole("button", { name: "Ada Lovelace" }));
+    await user.click(await screen.findByText("View full transcript"));
+    await screen.findByText("Q1 A1");
+  });
+
+  it("offers a retry when the transcript cannot be loaded", async () => {
+    const user = userEvent.setup();
+    svc.results.mockResolvedValue(RESULTS);
+    svc.resultDetail.mockResolvedValue(DETAIL);
+    svc.resultTurns.mockRejectedValueOnce(new Error("boom"));
+    svc.resultTurns.mockResolvedValueOnce({
+      transcript_source: "verbatim",
+      legacy_transcript: null,
+      turns: [{ turn_index: 0, speaker: "candidate", text: "Second try.", spoken_at: null }],
+    });
+    wrap(<ResultsPanel templateId="t1" />);
+    await user.click(await screen.findByRole("button", { name: "Ada Lovelace" }));
+    await user.click(await screen.findByText("View full transcript"));
+    await user.click(await screen.findByRole("button", { name: "Try again" }));
+    await screen.findByText("Second try.");
   });
 
   it("records the hiring team's decision and note, and the AI cannot make it for them", async () => {

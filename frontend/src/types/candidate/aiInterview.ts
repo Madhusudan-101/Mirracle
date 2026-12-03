@@ -61,7 +61,29 @@ export interface IntegritySummary {
 export interface AiInterviewQuestionFeedback {
   question: string;
   feedback: string;
-  score: number; // 1-10
+  score: number | null; // 1-10; null = not assessed (no verifiable quote)
+  /** A quote of the candidate's own words that was found in the real transcript. */
+  evidence?: string;
+  /** The grader gave a score but its quote was not in what the candidate said, so the score was dropped. */
+  evidence_unverified?: boolean;
+}
+
+/** 'verbatim' = graded from the recorded conversation; 'summary' = from the interviewer's own notes. */
+export type TranscriptSource = "verbatim" | "summary";
+
+export interface TranscriptTurn {
+  turn_index: number;
+  speaker: "candidate" | "interviewer";
+  text: string;
+  spoken_at: string;
+}
+
+/** The conversation behind a report, loaded only when someone opens it. */
+export interface TranscriptPayload {
+  transcript_source: TranscriptSource | null;
+  turns: TranscriptTurn[];
+  /** Older reports only have one text (the interviewer's summaries) instead of turns. */
+  legacy_transcript: string | null;
 }
 
 /** Scores are 0-100, same scale as PeerReport, so the dashboard can combine them. */
@@ -85,6 +107,10 @@ export interface AiInterviewReport {
 
 export interface AiInterviewReportDetail extends AiInterviewReport {
   report_markdown: string | null;
-  transcript: string | null;
+  /** The transcript is not sent with the report; load it with getReportTurns when it is opened. */
+  has_transcript?: boolean;
+  transcript_source?: TranscriptSource | null;
+  score_evidence?: Record<string, string>;
+  not_assessed?: string[];
   integrity_events?: IntegrityEvent[];
 }
