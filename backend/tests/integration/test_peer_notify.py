@@ -301,3 +301,52 @@ def test_history_works_for_someone_who_has_not_accepted_the_guidelines_and_for_o
     book(peer)  # an open meeting nobody has joined: no partner to report or rate
     row = _history(peer, ALICE)[0]
     assert row["partner_label"] is None and row["can_report_or_rate"] is False
+
+
+# ── maintenance is safe to call often and at the same time ───────────────────
+def test_a_reminder_already_claimed_by_another_run_is_not_sent_again(peer):
+    """Two overlapping runs: the other one set the flag after this one read the meeting."""
+    from app.routers.candidate import peer as peer_router
+    m = book(peer, invitee=BOB, minutes_ahead=10)
+    peer.mail.clear()
+    stale_copy = dict(peer.db.one("peer_scheduled_meetings", id=m["id"]))      # what a slow run read earlier
+    assert maintain(peer)["reminders_sent"] == 2                                  # the fast run sends
+    peer.mail.clear()
+    assert peer_router._send_due_reminders(stale_copy, datetime.now(timezone.utc)) == 0 and peer.mail == []
+
+
+def test_the_reminder_is_claimed_before_any_email_is_sent(peer, monkeypatch):
+    m = book(peer, invitee=BOB, minutes_ahead=10)
+    peer.mail.clear()
+    seen = []
+    real = peer_notify.send_reminder
+
+    def spy(meeting, sid, *, soon):
+        seen.append(peer.db.one("peer_scheduled_meetings", id=m["id"]).get("reminded_soon_at"))
+        return real(meeting, sid, soon=soon)
+
+    monkeypatch.setattr(peer_notify, "send_reminder", spy)
+    maintain(peer)
+    assert seen and all(seen)           # the flag was already set when each email went out
+
+
+def test_overlapping_runs_expire_and_count_a_stale_meeting_once(peer):
+    from app.routers.candidate import peer as peer_router
+    m = book(peer, invitee=BOB, minutes_ahead=10)
+    row = peer.db.one("peer_scheduled_meetings", id=m["id"])
+    row["scheduled_at"] = iso(now() - timedelta(hours=5))
+    row["status"] = "scheduled"
+    first = maintain(peer)
+    second = maintain(peer)
+    assert first["meetings_expired"] == 1 and second["meetings_expired"] == 0
+    assert peer.db.one("peer_scheduled_meetings", id=m["id"])["status"] == "expired"
+
+
+def test_a_no_show_is_counted_once_even_if_two_runs_see_the_same_meeting(peer):
+    from app.services import peer_precall
+    m = book(peer, invitee=BOB, minutes_ahead=10)
+    row = peer.db.one("peer_scheduled_meetings", id=m["id"])
+    row.update(scheduled_at=iso(now() - timedelta(minutes=30)), status="waiting", first_joiner_id=ALICE)
+    snapshot = dict(row)
+    assert peer_precall.record_no_show(snapshot) is True
+    assert peer_precall.record_no_show(snapshot) is False        # the second run loses the race

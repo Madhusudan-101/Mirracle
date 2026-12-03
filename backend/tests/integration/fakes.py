@@ -35,6 +35,7 @@ UNIQUE: Dict[str, List[tuple]] = {
     "profiles": [("id",)],
     "ai_interview_invites": [("template_id", "email")],
     "ai_voice_interview_turns": [("room_id", "turn_index")],
+    "maintenance_job_runs": [("job",)],
 }
 
 # table -> [(columns, predicate)] : unique only among rows where predicate(row) is true (partial index)
@@ -119,6 +120,23 @@ class Query:
         want = None if v in ("null", None) else v
         self.filters.append(lambda r: r.get(c) == want)
         return self
+
+    @property
+    def not_(self):
+        """supabase-py `.not_.is_(col, "null")`: negate the next is_/eq filter."""
+        outer = self
+
+        class _Not:
+            def is_(_, c, v):
+                want = None if v in ("null", None) else v
+                outer.filters.append(lambda r: r.get(c) != want)
+                return outer
+
+            def eq(_, c, v):
+                outer.filters.append(lambda r: r.get(c) != v)
+                return outer
+
+        return _Not()
 
     def ilike(self, c, pattern):
         out, i = [], 0

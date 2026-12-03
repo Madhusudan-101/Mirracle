@@ -169,7 +169,7 @@ questions, Deepgram captions), per-candidate report posted back to FastAPI.
 - Remove emails from any displayed name; remove secret/PII from logs; token never in URLs except the
   fragment, cleared after read.
 - CORS strict list, `helmet`-style headers on the Node server, TURN credentials only after auth.
-- Retention job: delete stored evidence after 90 days and old report transcripts per policy.
+- Retention job: delete stored evidence after 90 days and old report transcripts per policy. (Built: `purge_old_peer_evidence`, run about hourly from the maintenance endpoint; `PEER_EVIDENCE_RETENTION_DAYS`, default 90, min 7; only resolved reports.)
 
 ---
 

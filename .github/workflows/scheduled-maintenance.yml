@@ -1,0 +1,52 @@
+# Calls the backend's internal maintenance endpoints on a schedule.
+#
+# PeerMeet: reminder emails, automatic no-shows, expiring stale matches and meetings, and (about hourly,
+# decided by the backend) deleting old safety-report chat evidence. Without this nothing calls it.
+#
+# Repository secrets (Settings -> Secrets and variables -> Actions):
+#   BACKEND_URL               e.g. https://your-backend.onrender.com   (no trailing slash)
+#   PEERMEET_WEBHOOK_SECRET   same value as PEERMEET_WEBHOOK_SECRET (or PEERMEET_SHARED_SECRET) on the backend
+#
+# To schedule another endpoint, add one entry under `matrix.job.include` with its path and the NAME of the
+# secret that protects it. The endpoints are safe to call repeatedly and concurrently.
+name: Scheduled maintenance
+
+on:
+  schedule:
+    - cron: "*/5 * * * *"      # GitHub may start a run a few minutes late, and skips runs under heavy load
+  workflow_dispatch: {}        # "Run workflow" button, to test it by hand
+
+permissions: {}                # nothing here needs access to the repository
+
+jobs:
+  call:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # One run per job at a time; a slow run is never cancelled halfway through.
+    concurrency:
+      group: maintenance-${{ matrix.job.name }}
+      cancel-in-progress: false
+    strategy:
+      fail-fast: false
+      matrix:
+        job:
+          include:
+            - name: peermeet
+              path: /internal/peer/maintenance
+              secret: PEERMEET_WEBHOOK_SECRET
+    steps:
+      - name: Call ${{ matrix.job.path }}
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          TOKEN: ${{ secrets[matrix.job.secret] }}
+          JOB_PATH: ${{ matrix.job.path }}
+          SECRET_NAME: ${{ matrix.job.secret }}
+        run: |
+          if [ -z "$BACKEND_URL" ]; then echo "::error::Repository secret BACKEND_URL is not set"; exit 1; fi
+          if [ -z "$TOKEN" ]; then echo "::error::Repository secret $SECRET_NAME is not set"; exit 1; fi
+          # --retry-all-errors is safe: the endpoints are idempotent. A slow cold start gets a few tries.
+          curl --silent --show-error --fail-with-body \
+            --max-time 90 --retry 3 --retry-delay 10 --retry-all-errors \
+            -X POST "${BACKEND_URL%/}${JOB_PATH}" \
+            -H "Authorization: Bearer ${TOKEN}"
+          echo

@@ -6,6 +6,7 @@ peer feature (matching, scheduling, joining, getting a room token) and are unit-
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional, Set
 
@@ -287,3 +288,50 @@ def maybe_auto_suspend(reported_id: str, report_id: Optional[str]) -> bool:
         "report_id": report_id, "created_by": None,
     }).execute()
     return True
+
+
+# ── evidence retention ───────────────────────────────────────────────────────
+EVIDENCE_RETENTION_DEFAULT_DAYS = 90
+EVIDENCE_RETENTION_MIN_DAYS = 7
+EVIDENCE_PURGE_BATCH = 500
+# A report still being looked at keeps its evidence; only these are finished.
+RESOLVED_REPORT_STATUSES = ("actioned", "dismissed")
+
+
+def evidence_retention_days() -> int:
+    """PEER_EVIDENCE_RETENTION_DAYS, default 90, never below 7 (an unreadable value means the default)."""
+    try:
+        days = int(os.getenv("PEER_EVIDENCE_RETENTION_DAYS") or EVIDENCE_RETENTION_DEFAULT_DAYS)
+    except ValueError:
+        days = EVIDENCE_RETENTION_DEFAULT_DAYS
+    return max(EVIDENCE_RETENTION_MIN_DAYS, days)
+
+
+def purge_old_peer_evidence(retention_days: Optional[int] = None, *, at: Optional[datetime] = None) -> int:
+    """Set `evidence` to null on resolved reports whose retention period is over. Returns how many.
+
+    The report row stays (reason, details, reporter, status, notes, timestamps) so moderation history
+    survives; only the captured chat lines go. A report that is still `open` or `reviewing` keeps its
+    evidence however old it is. For a resolved one the period runs from the later of when it was filed
+    and when an admin resolved it, so a report that sat in the queue for weeks still gets the full period
+    after the decision. At most EVIDENCE_PURGE_BATCH rows per call (oldest first); the next call continues.
+    """
+    days = max(EVIDENCE_RETENTION_MIN_DAYS, retention_days if retention_days is not None else evidence_retention_days())
+    # No fractional seconds: the value goes inside a PostgREST or=() filter.
+    cutoff = ((at or now()) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    due = (
+        db_client.table("peer_user_reports").select("id")
+        .in_("status", list(RESOLVED_REPORT_STATUSES))
+        .not_.is_("evidence", "null")
+        .lt("created_at", cutoff)
+        .or_(f"reviewed_at.is.null,reviewed_at.lt.{cutoff}")
+        .order("created_at").limit(EVIDENCE_PURGE_BATCH).execute().data or []
+    )
+    ids = [r["id"] for r in due]
+    if not ids:
+        return 0
+    done = (
+        db_client.table("peer_user_reports").update({"evidence": None})
+        .in_("id", ids).in_("status", list(RESOLVED_REPORT_STATUSES)).execute().data or []
+    )
+    return len(done)

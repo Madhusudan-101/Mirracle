@@ -38,7 +38,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BaseModel, Field, field_validator
 
 from ...deps import get_current_user, db_client
-from ...services import peer_safety, peer_notify, peer_precall
+from ...services import maintenance_state, peer_safety, peer_notify, peer_precall
 from postgrest.exceptions import APIError
 
 logger = logging.getLogger(__name__)
@@ -1107,8 +1107,10 @@ def _participants_of(meeting: dict) -> list[str]:
 
 
 def _send_due_reminders(m: dict, now: datetime) -> int:
-    """Send the 24-hour and 15-minute reminders for a meeting, each at most once. Marked only when the
-    send was attempted for everyone, so a meeting booked at short notice does not get a "tomorrow" mail."""
+    """Send the 24-hour and 15-minute reminders for a meeting, each at most once. A meeting booked at short
+    notice does not get a "tomorrow" mail. The reminder is claimed (its timestamp set, only where it was still
+    empty) BEFORE anything is sent, so two overlapping maintenance runs cannot both send it; the price is that
+    a crash between the claim and the emails loses that one reminder rather than sending it twice."""
     start = _parse_ts(m["scheduled_at"])
     until_start = start - now
     created = _parse_ts(m.get("created_at"))
@@ -1120,21 +1122,32 @@ def _send_due_reminders(m: dict, now: datetime) -> int:
         and timedelta(hours=2) < until_start <= DAY_REMINDER_LEAD
         and created and (start - created) > DAY_REMINDER_LEAD + timedelta(hours=1)
     ):
-        for sid in _participants_of(m):
-            peer_notify.send_reminder(m, sid, soon=False)
-            sent += 1
-        db_client.table("peer_scheduled_meetings").update({"reminded_day_at": now.isoformat()}).eq("id", m["id"]).execute()
+        if _claim_reminder(m["id"], "reminded_day_at", now):
+            for sid in _participants_of(m):
+                peer_notify.send_reminder(m, sid, soon=False)
+                sent += 1
     if not m.get("reminded_soon_at") and timedelta(0) < until_start <= SOON_REMINDER_LEAD:
-        for sid in _participants_of(m):
-            peer_notify.send_reminder(m, sid, soon=True)
-            sent += 1
-        db_client.table("peer_scheduled_meetings").update({"reminded_soon_at": now.isoformat()}).eq("id", m["id"]).execute()
+        if _claim_reminder(m["id"], "reminded_soon_at", now):
+            for sid in _participants_of(m):
+                peer_notify.send_reminder(m, sid, soon=True)
+                sent += 1
     return sent
 
 
+def _claim_reminder(meeting_id: str, column: str, now: datetime) -> bool:
+    """Set the reminder timestamp only if it is still empty. True for exactly one caller, however many race."""
+    res = (
+        db_client.table("peer_scheduled_meetings").update({column: now.isoformat()})
+        .eq("id", meeting_id).is_(column, "null").execute()
+    )
+    return bool(res.data)
+
+
 def run_maintenance() -> dict:
-    """Close what nobody finished: stale matched tickets and scheduled meetings past their window.
-    Called on a schedule by POST /internal/peer/maintenance."""
+    """Close what nobody finished: stale matched tickets and scheduled meetings past their window, automatic
+    no-shows, reminder emails, and (about hourly) the retention clean-up of old report evidence.
+    Called every ~5 minutes by POST /internal/peer/maintenance. Safe to call often and concurrently: every
+    step is a conditional update, so a run that loses a race changes and counts nothing."""
     now = _now()
     tickets = meetings = no_shows = reminders = 0
     for t in (
@@ -1149,10 +1162,11 @@ def run_maintenance() -> dict:
             seen = _parse_ts(t.get("last_seen_at"))
             expired = bool((exp and exp < now) or (seen and seen < now - timedelta(minutes=5)))
         if expired:
-            db_client.table("peer_matchmaking_tickets").update({
+            # Only while still waiting/matched: a run that lost a race changes nothing and counts nothing.
+            res = db_client.table("peer_matchmaking_tickets").update({
                 "status": "expired", "ended_at": now.isoformat(),
-            }).eq("id", t["id"]).execute()
-            tickets += 1
+            }).eq("id", t["id"]).in_("status", ["waiting", "matched"]).execute()
+            tickets += len(res.data or [])
     for m in (
         db_client.table("peer_scheduled_meetings").select("*")
         .in_("status", list(ACTIVE_STATUSES)).execute().data or []
@@ -1168,11 +1182,41 @@ def run_maintenance() -> dict:
                     logger.exception("no-show email failed")
             continue
         if now > _meeting_window(m)[1]:
-            db_client.table("peer_scheduled_meetings").update({"status": "expired"}).eq("id", m["id"]).execute()
-            meetings += 1
+            res = (
+                db_client.table("peer_scheduled_meetings").update({"status": "expired"})
+                .eq("id", m["id"]).in_("status", list(ACTIVE_STATUSES)).execute()
+            )
+            meetings += len(res.data or [])
             continue
         reminders += _send_due_reminders(m, now)
-    return {"tickets_expired": tickets, "meetings_expired": meetings, "no_shows": no_shows, "reminders_sent": reminders}
+    email_ready = bool(os.getenv("RESEND_API_KEY") and os.getenv("OA_EMAIL_FROM"))
+    if (reminders or no_shows) and not email_ready:
+        logger.warning("PeerMeet maintenance had emails to send but RESEND_API_KEY / OA_EMAIL_FROM are not set; nobody was emailed")
+    evidence_ran, evidence_cleared = _run_evidence_purge(now)
+    return {
+        "tickets_expired": tickets, "meetings_expired": meetings, "no_shows": no_shows, "reminders_sent": reminders,
+        "evidence_cleared": evidence_cleared, "evidence_purge_ran": evidence_ran, "email_configured": email_ready,
+    }
+
+
+EVIDENCE_PURGE_JOB = "peer_evidence_purge"
+EVIDENCE_PURGE_EVERY = timedelta(hours=1)
+
+
+def _run_evidence_purge(now: datetime) -> tuple[bool, int]:
+    """About once an hour, clear evidence past its retention. Never lets a failure here stop the rest."""
+    try:
+        if not maintenance_state.claim_job(EVIDENCE_PURGE_JOB, EVIDENCE_PURGE_EVERY, now):
+            return False, 0
+    except Exception:  # noqa: BLE001
+        logger.exception("peer evidence purge: could not check the schedule")
+        return False, 0
+    try:
+        return True, peer_safety.purge_old_peer_evidence(at=now)
+    except Exception:  # noqa: BLE001
+        logger.exception("peer evidence purge failed")
+        maintenance_state.release_job(EVIDENCE_PURGE_JOB, EVIDENCE_PURGE_EVERY, now)   # try again next run
+        return True, 0
 
 
 def _complete_scheduled_meeting_for_room(room_id: str) -> None:

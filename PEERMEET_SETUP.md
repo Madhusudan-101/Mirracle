@@ -137,15 +137,31 @@ VITE_PEERMEET_URL=https://your-peermeet-client # already used by the dashboard t
 
 ## 7. Scheduler (required for reminders, no-shows and cleanup)
 
-Call every **5 minutes** from any scheduler (Render cron, GitHub Actions, cron-job.org):
+The repo ships `.github/workflows/scheduled-maintenance.yml`, which calls the endpoint every **5 minutes** from GitHub Actions.
+To turn it on:
+
+1. [ ] GitHub repo → Settings → Secrets and variables → Actions → add **`BACKEND_URL`** (e.g. `https://your-backend.onrender.com`, no trailing slash) and **`PEERMEET_WEBHOOK_SECRET`** (the same value as `PEERMEET_WEBHOOK_SECRET`, or `PEERMEET_SHARED_SECRET` if you do not split them, on the backend).
+2. [ ] Run `backend/db/maintenance_job_runs_migration.sql` in the Supabase SQL editor (lets the hourly clean-up agree on when it last ran; without it the clean-up only runs in the first 5 minutes of each hour).
+3. [ ] Actions tab → "Scheduled maintenance" → **Run workflow** once. It must turn green; the log shows the returned counts.
+
+Notes: GitHub starts scheduled runs a few minutes late at busy times and sometimes skips one, and it **disables scheduled workflows after 60 days without repository activity** (re-enable it from the Actions tab). Any other scheduler works too (Render cron, cron-job.org):
 
 ```bash
 curl -X POST "https://your-backend/internal/peer/maintenance" \
      -H "Authorization: Bearer $PEERMEET_SHARED_SECRET"     # or PEERMEET_WEBHOOK_SECRET if you split them
 ```
 
-It sends the 24-hour and 15-minute reminders (each once), marks "waited 10 minutes, nobody came" as a no-show and tells the
-person it was not their fault, expires stale matches and meetings, and returns counts you can alert on.
+It is safe to call often or twice at once: reminders are claimed before they are sent (each goes out once), a no-show or expiry is counted once.
+Each call sends the 24-hour and 15-minute reminders, marks "waited 10 minutes, nobody came" as a no-show and tells the person it
+was not their fault, expires stale matches and meetings, and about once an hour deletes old report evidence. It returns counts you can alert on:
+`tickets_expired`, `meetings_expired`, `no_shows`, `reminders_sent`, `evidence_cleared`, `evidence_purge_ran`, and `email_configured`.
+
+**Email:** reminders and no-show emails need `RESEND_API_KEY` and `OA_EMAIL_FROM` on the backend. If either is empty, emails are skipped
+silently; `email_configured: false` in the response (and a warning in the backend log) tells you.
+
+**Evidence retention:** the last chat lines attached to a safety report are deleted `PEER_EVIDENCE_RETENTION_DAYS` days (default 90, minimum 7)
+after the report was filed or resolved, whichever is later. Reports still `open` or `reviewing` keep their evidence. The report row
+(reason, details, who, status, notes, dates) is always kept.
 
 - [ ] Scheduler created and returning 200
 
