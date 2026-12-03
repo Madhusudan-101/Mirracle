@@ -38,6 +38,7 @@ from postgrest.exceptions import APIError
 from ...deps import db_client
 from . import job_scoring_agent
 from .job_scoring_agent import available_dimensions, finalize_scoring, score_application
+from .assessment_signal import get_assessment_signal
 from .company_interview_signal import get_company_interview_signal
 from .interview_signal_service import get_mock_interview_signal
 from .resume_history_service import load_previous_analysis
@@ -96,11 +97,16 @@ def _get_job_scoring_model_version_id() -> Optional[str]:
 _HIDDEN_FROM_CANDIDATE = "Assessed in this company's interview. Details are shared with the hiring team only."
 
 
-def build_scoring_meta(coverage: float, interview_signal: Optional[dict]) -> dict:
+def build_scoring_meta(
+    coverage: float,
+    interview_signal: Optional[dict],
+    assessment_signal: Optional[dict] = None,
+) -> dict:
     """Extra, auditable facts stored next to a score (analysis_json["scoring_meta"]).
     coverage: 0-1 share of the job's weight that sits on scored dimensions.
-    interview: where dimensions.interview came from and how far to trust it (null = no data).
-    integrity_flag_count is information for the hiring team only; it never changes a score."""
+    interview / assessment: where each dimension came from and how far to trust it
+    (null = no data). Integrity counts are information for the hiring team only;
+    they never change a score."""
     interview = None
     if interview_signal:
         interview = {
@@ -117,7 +123,17 @@ def build_scoring_meta(coverage: float, interview_signal: Optional[dict]) -> dic
         else:
             interview.update(confidence=interview_signal.get("confidence"),
                              attempts_counted=interview_signal.get("attempts_counted"))
-    return {"coverage": coverage, "interview": interview}
+    assessment = None
+    if assessment_signal:
+        assessment = {
+            "source": assessment_signal.get("source"),
+            "score": assessment_signal.get("score"),
+            "raw_score": assessment_signal.get("raw_score"),
+            "max_score": assessment_signal.get("max_score"),
+            "integrity": assessment_signal.get("integrity") or {},
+            "submitted_at": assessment_signal.get("submitted_at"),
+        }
+    return {"coverage": coverage, "interview": interview, "assessment": assessment}
 
 
 def candidate_safe_analysis(analysis_json: Optional[dict]) -> dict:
@@ -197,11 +213,13 @@ async def run_scoring_for_application(application_id: str, rescore: bool = False
 
         required_skills = get_job_skill_names(app_row["job_id"])
         interview_signal = interview_signal_for(app_row)
+        assessment_signal = get_assessment_signal(application_id)
         # Decided here, from the data, BEFORE the model is called.
         available = available_dimensions(
             resume_text=prev.resume_text,
             portfolio_metrics=prev.portfolio,
             mock_interview_signal=interview_signal,
+            has_assessment_data=bool(assessment_signal),
         )
         result = await score_application(
             resume_text=prev.resume_text,
@@ -212,8 +230,11 @@ async def run_scoring_for_application(application_id: str, rescore: bool = False
             weights=weights,
             available=available,
             mock_interview_signal=interview_signal,
+            assessment_signal=assessment_signal,
         )
-        outcome = finalize_scoring(result, weights, available, interview_signal=interview_signal)
+        outcome = finalize_scoring(result, weights, available,
+                                   interview_signal=interview_signal,
+                                   assessment_signal=assessment_signal)
         composite = outcome.weighted_composite
 
         weights_snapshot = {
@@ -232,7 +253,7 @@ async def run_scoring_for_application(application_id: str, rescore: bool = False
             "model_version_id": _get_job_scoring_model_version_id(),
             "analysis_json": {
                 **outcome.result.model_dump(mode="json"),
-                "scoring_meta": build_scoring_meta(outcome.coverage, interview_signal),
+                "scoring_meta": build_scoring_meta(outcome.coverage, interview_signal, assessment_signal),
             },
             "placement_probability": outcome.result.placement_probability,
             "weighted_composite": composite,

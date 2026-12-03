@@ -202,7 +202,10 @@ SYSTEM_INSTRUCTION = (
     "average, the rationale MUST state the attempt count and confidence level (e.g. 'Based on "
     "5 completed practice interviews, medium confidence') and must never describe it as a "
     "company interview result.\n"
-    "5. dimensions.assessment — scored only when marked AVAILABLE.\n"
+    "5. dimensions.assessment - when available, it comes from the ASSESSMENT SIGNAL block "
+    "below (the candidate's own completed OA for this job). Use that score; the server "
+    "sets the final number in code. The rationale should summarise the result; never "
+    "treat integrity flags as a penalty, they are shown to the hiring team as information.\n"
     "For an UNAVAILABLE dimension, set score to null and rationale to 'No data.'\n\n"
     "skills_match — compare the JD's required skills against everything credible in the resume "
     "+ verified portfolio. matched / missing are skill names; coverage_pct = matched / total "
@@ -216,6 +219,22 @@ SYSTEM_INSTRUCTION = (
     "recruiter_verdict.recommendation must be exactly one of: advance, consider, hold, reject.\n"
     "Never wrap the JSON in prose or markdown fences."
 )
+
+
+def assessment_signal_text(signal: Dict[str, Any]) -> str:
+    """The ASSESSMENT SIGNAL block for the prompt."""
+    integ = signal.get("integrity") or {}
+    return (
+        "ASSESSMENT SIGNAL (source: online_assessment - the candidate's own completed OA for this job; "
+        "use this as the basis for dimensions.assessment):\n"
+        f"  score: {signal.get('score')} / 100\n"
+        f"  raw_score: {signal.get('raw_score')} of {signal.get('max_score')}\n"
+        f"  submitted_at: {signal.get('submitted_at')}\n"
+        "  integrity (for the hiring team's information, never a penalty): "
+        f"tab_switches={integ.get('tab_switches', 0)}, "
+        f"fullscreen_exits={integ.get('fullscreen_exits', 0)}, "
+        f"paste_events={integ.get('paste_events', 0)}\n"
+    )
 
 
 def interview_signal_text(signal: Dict[str, Any]) -> str:
@@ -315,10 +334,11 @@ def parse_scoring_output(raw: str, available: Dict[str, bool]) -> JobScoringResu
         result = JobScoringResult.model_validate_json(raw)
     except ValidationError as exc:
         raise ScoringValidationError(f"Model output failed schema validation: {exc}") from exc
-    # The interview number is always set in code (force_interview_score), so the model
-    # leaving it empty is not an error.
+    # Interview and assessment numbers are always set in code (force_*_score), so the
+    # model leaving them empty is not an error.
     missing = [d for d in _DIMENSIONS
-               if d != "interview" and available.get(d) and getattr(result.dimensions, d).score is None]
+               if d not in ("interview", "assessment")
+               and available.get(d) and getattr(result.dimensions, d).score is None]
     if missing:
         raise ScoringValidationError(f"Model returned no score for available dimension(s): {', '.join(missing)}")
     return result
@@ -329,6 +349,23 @@ def parse_scoring_output(raw: str, available: Dict[str, bool]) -> JobScoringResu
 _PRACTICE_NOTE = "Practice AI interviews only (not an interview run by this company)."
 _COMPANY_NOTE = "From this company's own AI interview for this job."
 _INTERVIEW_NOTES = {"practice_average": _PRACTICE_NOTE, "company_interview": _COMPANY_NOTE}
+_ASSESSMENT_NOTE = "From the candidate's completed online assessment for this job."
+
+
+def force_assessment_score(
+    result: JobScoringResult, assessment_signal: Optional[Dict[str, Any]]
+) -> JobScoringResult:
+    """The assessment number is never the model's. With a signal (a submitted OA) the
+    score is the signal's score and the source is recorded; with none it is null,
+    whatever the model returned. Rationale text is kept."""
+    current = result.dimensions.assessment
+    if assessment_signal and assessment_signal.get("score") is not None:
+        score = int(round(max(0.0, min(100.0, float(assessment_signal["score"])))))
+        forced = current.model_copy(update={"score": score, "source": assessment_signal.get("source")})
+    else:
+        forced = current.model_copy(update={"score": None, "source": None})
+    dims = result.dimensions.model_copy(update={"assessment": forced})
+    return result.model_copy(update={"dimensions": dims})
 
 
 def force_interview_score(
@@ -370,6 +407,7 @@ def weight_coverage(weights: Dict[str, int], available: Dict[str, bool]) -> floa
 def finalize_scoring(
     result: JobScoringResult, weights: Dict[str, int], available: Dict[str, bool],
     interview_signal: Optional[Dict[str, Any]] = None,
+    assessment_signal: Optional[Dict[str, Any]] = None,
 ) -> ScoringOutcome:
     """Apply the code's decision to the model's answer. Every unavailable
     dimension is forced to null with a fixed rationale — even if the model
@@ -377,6 +415,8 @@ def finalize_scoring(
     available dimensions only, with their weights renormalized to 100."""
     if available.get("interview") and interview_signal:
         result = force_interview_score(result, interview_signal)
+    if available.get("assessment") and assessment_signal:
+        result = force_assessment_score(result, assessment_signal)
     dims = result.dimensions.model_copy(deep=True)
     unavailable: List[str] = []
     for dim in _DIMENSIONS:
@@ -399,6 +439,14 @@ def finalize_scoring(
             setattr(dims, dim, current.model_copy(update={
                 "rationale": rationale,
                 "source": source if interview_signal else current.source,
+            }))
+        elif dim == "assessment" and assessment_signal:
+            # Same treatment for the assessment dimension: record its source in the stored result.
+            rationale = current.rationale
+            if not rationale.startswith(_ASSESSMENT_NOTE):
+                rationale = f"{_ASSESSMENT_NOTE} {rationale}".strip()
+            setattr(dims, dim, current.model_copy(update={
+                "rationale": rationale, "source": assessment_signal.get("source"),
             }))
     enforced = result.model_copy(update={"dimensions": dims})
     scored = composite_and_coverage(dims, weights)
@@ -446,6 +494,7 @@ async def score_application(
     weights: Dict[str, int],
     available: Dict[str, bool],
     mock_interview_signal: Optional[Dict[str, Any]] = None,
+    assessment_signal: Optional[Dict[str, Any]] = None,
 ) -> JobScoringResult:
     """Run the job-scoped Gemini evaluation. ``available`` comes from
     ``available_dimensions`` and is passed to the model as a fixed fact.
@@ -493,6 +542,8 @@ async def score_application(
 
     if mock_interview_signal and available.get("interview"):
         contents.append(interview_signal_text(mock_interview_signal))
+    if assessment_signal and available.get("assessment"):
+        contents.append(assessment_signal_text(assessment_signal))
 
     config = genai_types.GenerateContentConfig(
         system_instruction=SYSTEM_INSTRUCTION,
@@ -508,8 +559,9 @@ async def score_application(
         raw = await _generate_raw(client, contents, config)
         try:
             result = parse_scoring_output(raw, available)
-            # The model writes only the interview rationale; the number comes from the data.
-            return force_interview_score(result, mock_interview_signal if available.get("interview") else None)
+            # The model writes only the rationales; numbers come from the data.
+            result = force_interview_score(result, mock_interview_signal if available.get("interview") else None)
+            return force_assessment_score(result, assessment_signal if available.get("assessment") else None)
         except ScoringValidationError as exc:
             last_error = exc
             logger.warning("Job scoring output invalid (attempt %d/%d): %s",

@@ -36,6 +36,7 @@ from app.deps import require_candidate_role, require_company_role  # noqa: E402
 for m in (oa, oac, co):
     m.db_client = db
 oa._notify_submitted = lambda attempt: None
+oa._trigger_rescore = lambda application_id: None
 oac.MIN_SECONDS_BETWEEN_RUNS = 0
 
 NOW = datetime.now(timezone.utc)

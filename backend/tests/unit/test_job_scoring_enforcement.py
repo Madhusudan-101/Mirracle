@@ -275,7 +275,7 @@ def test_scoring_meta_describes_the_interview_source():
     practice = SVC.build_scoring_meta(0.8, SIGNAL)
     assert practice["interview"] == {"source": "practice_average", "score": 70, "completed_at": "2026-11-30",
                                      "confidence": "medium", "attempts_counted": 3}
-    assert SVC.build_scoring_meta(0.4, None) == {"coverage": 0.4, "interview": None}
+    assert SVC.build_scoring_meta(0.4, None) == {"coverage": 0.4, "interview": None, "assessment": None}
 
 
 def test_candidates_never_see_a_company_interviews_details():
@@ -297,3 +297,64 @@ def test_a_candidates_own_practice_data_stays_visible_and_old_analyses_pass_thro
     legacy = {"dimensions": {"interview": {"score": 55, "rationale": "old"}}, "placement_probability": 70}
     assert SVC.candidate_safe_analysis(legacy) == legacy                          # no source, no meta: unchanged
     assert SVC.candidate_safe_analysis(None) == {}
+
+
+# ── the assessment number is set in code, never by the model ─────────
+
+ASSESSMENT_SIGNAL = {
+    "score": 68, "source": "online_assessment", "raw_score": 68.0, "max_score": 100,
+    "integrity": {"tab_switches": 2, "fullscreen_exits": 0, "paste_events": 0,
+                  "snapshots_no_face": 1, "snapshots_multi_face": 0},
+    "submitted_at": "2026-12-02T10:00:00Z",
+}
+AV_ASSESS = {**AV, "assessment": True}
+
+
+def test_model_returned_assessment_score_is_overwritten_by_the_signal():
+    result = A.parse_scoring_output(model_json(assessment=99), AV_ASSESS)
+    forced = A.force_assessment_score(result, ASSESSMENT_SIGNAL)
+    assert forced.dimensions.assessment.score == 68
+    assert forced.dimensions.assessment.source == "online_assessment"
+    assert forced.dimensions.assessment.rationale == "r"             # model's text kept
+
+
+def test_without_assessment_data_the_score_is_null_whatever_the_model_said():
+    result = A.parse_scoring_output(model_json(assessment=99), AV)   # assessment unavailable
+    assert A.force_assessment_score(result, None).dimensions.assessment.score is None
+    out = A.finalize_scoring(result, W, AV, assessment_signal=ASSESSMENT_SIGNAL)
+    assert out.result.dimensions.assessment.score is None            # available flag is false
+
+
+def test_the_model_may_leave_the_assessment_empty_when_it_is_available():
+    result = A.parse_scoring_output(model_json(assessment=None), AV_ASSESS)
+    assert result.dimensions.assessment.score is None                # no validation error
+
+
+def test_composite_uses_the_forced_assessment_score():
+    # weights 40/20/20/10/10 and every dimension scored (assessment 10 now matters).
+    av = {**AV_ASSESS, "interview": True}
+    model = A.parse_scoring_output(model_json(interview=10, assessment=10), av)
+    out = A.finalize_scoring(model, W, av, interview_signal=COMPANY_SIGNAL, assessment_signal=ASSESSMENT_SIGNAL)
+    dims = out.result.dimensions
+    assert dims.interview.score == 82 and dims.assessment.score == 68
+    assert dims.assessment.source == "online_assessment"
+    expected = round((80 * 40 + 60 * 20 + 50 * 20 + 82 * 10 + 68 * 10) / 100, 2)
+    assert out.weighted_composite == expected
+    assert out.coverage == 1.0
+
+
+def test_available_dimensions_reads_the_assessment_flag():
+    av = A.available_dimensions(resume_text="x", portfolio_metrics=None,
+                                mock_interview_signal=None, has_assessment_data=False)
+    assert av["assessment"] is False
+    av = A.available_dimensions(resume_text="x", portfolio_metrics=None,
+                                mock_interview_signal=None, has_assessment_data=True)
+    assert av["assessment"] is True
+
+
+def test_scoring_meta_describes_the_assessment():
+    meta = SVC.build_scoring_meta(0.9, None, ASSESSMENT_SIGNAL)
+    assert meta["assessment"]["source"] == "online_assessment" and meta["assessment"]["score"] == 68
+    assert meta["assessment"]["integrity"]["tab_switches"] == 2 and meta["assessment"]["raw_score"] == 68.0
+    # Old callers that pass no assessment still work.
+    assert SVC.build_scoring_meta(0.5, None)["assessment"] is None

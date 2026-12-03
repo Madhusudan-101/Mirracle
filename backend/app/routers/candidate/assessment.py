@@ -422,7 +422,22 @@ def _finalize(attempt: dict, sections: List[dict]) -> dict:
     final = updated or _get_attempt(attempt["application_id"]) or attempt
     if updated:
         _notify_submitted(attempt)
+        _trigger_rescore(attempt["application_id"])
     return final
+
+
+def _trigger_rescore(application_id: str) -> None:
+    """A finished OA is new evidence for dimensions.assessment: re-score the application
+    in the background. Best effort; any failure is logged and never affects submission.
+    Runs the async coroutine in a daemon thread so the request thread returns immediately."""
+    def work() -> None:
+        try:
+            import asyncio
+            from ...services.candidate.application_scoring_service import run_scoring_for_application
+            asyncio.run(run_scoring_for_application(application_id, rescore=True))
+        except Exception:  # noqa: BLE001
+            log.exception("OA rescore failed for application %s", application_id)
+    threading.Thread(target=work, daemon=True).start()
 
 
 def _notify_submitted(attempt: dict) -> None:

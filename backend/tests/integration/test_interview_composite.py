@@ -270,7 +270,7 @@ def test_coverage_drops_when_there_is_no_interview(env, world, scoring):
     import asyncio
     asyncio.run(svc.run_scoring_for_application(world.app["id"], rescore=True))
     body = get_company_view(env, world).json()
-    assert body["scoring_meta"] == {"coverage": 0.8, "interview": None}
+    assert body["scoring_meta"] == {"coverage": 0.8, "interview": None, "assessment": None}
     assert body["weighted_composite"] == round((80 * 40 + 60 * 20 + 50 * 20) / 80, 2)
 
 
@@ -288,7 +288,7 @@ def test_the_candidate_never_sees_the_company_interviews_details(env, world, sco
     assert interview["score"] is None and "hiring team only" in interview["rationale"]
     text = str(body)
     assert "integrity" not in text and "competency_scores" not in text and "System design" not in text
-    assert body["scoring_meta"] == {"coverage": 1.0, "interview": {"source": "company_interview"}}
+    assert body["scoring_meta"] == {"coverage": 1.0, "interview": {"source": "company_interview"}, "assessment": None}
     # The company's copy is the full one, and the stored row was not altered by the candidate's read.
     assert get_company_view(env, world).json()["analysis_json"]["dimensions"]["interview"]["score"] == 82
 

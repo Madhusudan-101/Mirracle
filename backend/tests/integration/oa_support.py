@@ -88,6 +88,7 @@ def oa(monkeypatch):
     monkeypatch.setattr(oa_judge, "_run_local", local_direct)
     monkeypatch.setattr(cand_code, "MIN_SECONDS_BETWEEN_RUNS", 0)
     monkeypatch.setattr(cand_oa, "_notify_submitted", lambda attempt: None)
+    monkeypatch.setattr(cand_oa, "_trigger_rescore", lambda application_id: None)
 
     drive = {"id": "drive-1", "job_id": "job-1", "college_id": COLLEGE, "status": "live",
              "oa_window_start": (NOW - timedelta(hours=1)).isoformat(),

@@ -32,7 +32,8 @@ from app import main  # noqa: E402
 from app.deps import require_candidate_role  # noqa: E402
 
 oa.db_client = db
-oa._notify_submitted = lambda attempt: None   # emails are covered in the coding/company test
+oa._notify_submitted = lambda attempt: None
+oa._trigger_rescore = lambda application_id: None   # emails are covered in the coding/company test
 ME = {"id": "stu-1", "college_id": "col-1", "domain": "tech"}
 main.app.dependency_overrides[require_candidate_role] = lambda: ME
 
